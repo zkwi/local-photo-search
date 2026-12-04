@@ -89,7 +89,7 @@ Text-to-image search needs a model that puts photos and sentences into the same 
 ## Privacy
 
 - Photos, thumbnails and the index stay on your computer (in the app's `index` folder) and are never uploaded.
-- Recent searches are kept only in the app's local data on this computer; remove them one by one or clear all at once with **Clear** in the search box dropdown.
+- Recent searches are kept only in the app's local data on this computer; remove them one by one in the search box dropdown, or clear all at once with **Clear** next to Recent searches on the home page.
 - The app never checks for updates by itself. **Library settings → Check for updates** just opens the releases page in your browser.
 - The `index` folder holds thumbnails (low-resolution copies of your photos) and `config.json` holds your folder paths, so don't share them.
 - The background service only accepts requests from this computer, and the app window can only load local content. See [SECURITY.md](SECURITY.md) for details and how to report a vulnerability.

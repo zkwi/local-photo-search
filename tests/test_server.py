@@ -870,3 +870,76 @@ def test_export_dedup_numbered_copies_and_max_length(library, ready, tmp_path, m
     # ids 超过 max_length=5000 被拒绝（422）
     res_over = call_raw("POST", "/api/export", json={"ids": list(range(5001)), "dest": str(dest)})
     assert res_over.status_code == 422
+
+
+def test_boot_index_new_error_keeps_ready_and_triggers_queued_rescan(library, monkeypatch):
+    """boot() 进入 ready 后若 index_new() 抛异常：保持 ready 与 scan_failed 警告，并正常触发已排队的重扫。"""
+    from backend import server
+
+    _, cfg = library
+    lock = threading.Lock()
+    monkeypatch.setattr(server, "CFG", cfg)
+    monkeypatch.setattr(server.S, "phase", "starting")
+    monkeypatch.setattr(server.S, "stage", "reading_index")
+    monkeypatch.setattr(server.S, "error", None)
+    monkeypatch.setattr(server.S, "warning", None)
+    monkeypatch.setattr(server.S, "task", None)
+    monkeypatch.setattr(server.S, "model", None)
+    monkeypatch.setattr(server.S, "bg", None)
+    monkeypatch.setattr(server.S, "snap", None)
+    monkeypatch.setattr(server.S, "scan_lock", lock)
+    monkeypatch.setattr(server.S, "scan_state_lock", threading.Lock())
+    monkeypatch.setattr(server.S, "cancel_scan", threading.Event())
+    monkeypatch.setattr(server.S, "rescan_again", False)
+    monkeypatch.setattr(server, "model_cached", lambda _m: True)
+    monkeypatch.setattr(server, "load_model", lambda _m: StubModel())
+
+    # 1) 无排队重扫时：异常降级为 scan_failed 警告，服务保持 ready 且接口正常可用
+    def fail_index_new(_con, _sync):
+        assert server.S.phase == "ready"
+        server.S.task = {"stage": "embed", "done": 1, "total": 10}
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(server, "index_new", fail_index_new)
+    server.boot()
+    assert server.S.phase == "ready" and server.S.stage is None and server.S.error is None
+    assert server.S.warning == {"code": "scan_failed", "detail": "RuntimeError: CUDA out of memory"}
+    assert server.S.task is None and not lock.locked()
+
+    st, body = call("GET", "/api/status")
+    assert st == 200 and body["phase"] == "ready" and body["searchable"] is True
+    assert body["error"] is None and body["warning"]["code"] == "scan_failed"
+    assert call("GET", "/api/recent")[0] == 200
+
+    # 2) index_new() 失败前已有重扫排队：scan_finished() 见 S.phase == "ready" 正常交接触发重扫而不丢弃
+    rescan_started = []
+
+    def fail_after_queuing(_con, _sync):
+        assert server.S.phase == "ready"
+        assert server.rescan() == "queued"
+        raise RuntimeError("disk full")
+
+    def fake_start_rescan_thread():
+        rescan_started.append({
+            "phase": server.S.phase,
+            "warning": server.S.warning,
+            "locked": server.S.scan_lock.locked(),
+            "rescan_again": server.S.rescan_again,
+            "task": server.S.task,
+        })
+        server.scan_finished()
+
+    monkeypatch.setattr(server, "index_new", fail_after_queuing)
+    monkeypatch.setattr(server, "_start_rescan_thread", fake_start_rescan_thread)
+    server.boot()
+    assert len(rescan_started) == 1
+    assert rescan_started[0] == {
+        "phase": "ready",
+        "warning": {"code": "scan_failed", "detail": "RuntimeError: disk full"},
+        "locked": True,
+        "rescan_again": False,
+        "task": {"stage": "scan"},
+    }
+    assert server.S.phase == "ready" and server.S.error is None
+    assert server.S.warning == {"code": "scan_failed", "detail": "RuntimeError: disk full"}
+    assert server.S.task is None and not lock.locked()

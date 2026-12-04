@@ -302,7 +302,11 @@ def boot():
         with S.scan_state_lock:
             S.phase, S.stage = "ready", None
         log.info("就绪：%d 张照片", len(S.snap.ids))
-        index_new(con, sync)
+        try:
+            index_new(con, sync)
+        except Exception as e:
+            log.exception("扫描失败")
+            S.warning = error_info(e, "scan_failed")
     except Exception as e:
         log.exception("启动失败")
         with S.scan_state_lock:
