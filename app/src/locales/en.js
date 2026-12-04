@@ -290,6 +290,8 @@ LOCALES.en = {
   "help.all": "Select all loaded photos",
   "help.copy_key": "<kbd>Ctrl</kbd>+<kbd>C</kbd>",
   "help.copy": "Copy the photo (with several selected: their file paths)",
+  "help.zoom_key": "<kbd>Ctrl</kbd>+Scroll or <kbd>Ctrl</kbd>+<kbd>±</kbd>",
+  "help.zoom": "Change thumbnail size",
   "help.esc_key": "<kbd>Esc</kbd>",
   "help.esc": "Clear selection; in the preview, leave zoom first, then close",
   "help.viewer_key": "Preview: <kbd>←</kbd> <kbd>→</kbd>",
@@ -310,6 +312,7 @@ LOCALES.en = {
   "time.today": "Today",
   "time.yesterday": "Yesterday",
   "time.day_before_yesterday": "Day before yesterday",
+  "time.last_week": "Last week",
 
   "banner.restart": "Restart background service",
   "banner.restarting": "Restarting the background service…",

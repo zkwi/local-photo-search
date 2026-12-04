@@ -184,7 +184,7 @@ async function pollStatus(epoch) {
     const warning = warningText(s.warning);
     const ready = t(s.screenshots ? "status.ready" : "status.ready_no_shots", // 没有截图时不写“0 张截图”
       { photos: t("count.photos", { n: s.count }), shots: t("count.screenshots", { n: s.screenshots }) });
-    setStatus(warning ? "busy" : "ready", ready + (warning ? t("status.has_warning") : ""), warning);
+    setStatus(warning ? "warn" : "ready", ready + (warning ? t("status.has_warning") : ""), warning);
   }
   if (s.browsable && !prev?.browsable) goHome();
   if (s.searchable && app.pending) {
@@ -194,13 +194,17 @@ async function pollStatus(epoch) {
     else openView(spec);
   }
   // 新照片加入索引（建索引时每 20 秒左右一批，或扫描结束）：首页还不满一页（第一次建索引）时直接刷新；
-  // 已经满屏了就只提示，免得正在看的照片隔一会儿跳一下。整个任务结束时停在顶部的话再刷新一次
+  // 已经满屏了就只提示，免得正在看的照片隔一会儿跳一下。整个任务结束时停在顶部的话再刷新一次；
+  // 大图预览打开期间不静默替换底层列表，只提示刷新，防止当前索引错位
   const grew = prev && s.count !== prev.count;
   const finished = prev?.task && !s.task;
   if ((grew || finished) && app.view?.mode === "recent" && !app.stack.length) {
-    if (app.view.results.length < PAGE || (finished && window.scrollY < 200)) reloadView();
-    else if (grew) {
-      $("#refresh-note").textContent = s.count > prev.count ? t("toolbar.refresh_note") : t("toolbar.refresh_updated");
+    const shouldReload = app.view.results.length < PAGE || (finished && window.scrollY < 200);
+    if (shouldReload && !viewer.open) reloadView();
+    else if (grew || (shouldReload && viewer.open)) {
+      if (grew || $("#refresh-note").hidden) {
+        $("#refresh-note").textContent = grew && s.count > prev.count ? t("toolbar.refresh_note") : t("toolbar.refresh_updated");
+      }
       $("#refresh-note").hidden = false;
     }
   } else if (finished && app.view?.mode === "dups") {
@@ -221,6 +225,7 @@ function showBanner(text) {
   $("#banner-text").textContent = text;
   $("#banner-action").hidden = !tauri;
   if (!$("#banner").matches(":popover-open")) $("#banner").showPopover();
+  if (toastEl.matches(":popover-open")) positionToast();
 }
 
 /* 外壳报来的错误是 {code, detail}（见 src-tauri/src/lib.rs），按当前语言显示 */
@@ -258,12 +263,17 @@ async function restartBackend() {
   app.backendDown = false;
   app.status = null; // 重新就绪后回到首页
   $("#banner").hidePopover();
+  if (toastEl.matches(":popover-open")) positionToast();
   $("#banner-action").disabled = false;
   startPolling();
 }
 
 let pageSeq = 0;
 let pageCtrl = null;
+
+function setLoadingBar(on) {
+  $(".bar").classList.toggle("loading", on);
+}
 
 function cancelPageLoad() {
   pageSeq++;
@@ -272,6 +282,7 @@ function cancelPageLoad() {
     pageCtrl = null;
   }
   if (app.view) app.view.loading = false;
+  setLoadingBar(false);
 }
 
 function openView(spec, push = true) {
@@ -302,6 +313,9 @@ function reloadView() {
 
 function back() {
   if (!app.stack.length || viewer.open || settings.open || help.open) return;
+  hideMenu();
+  hideSuggest();
+  if (timeMenu.matches(":popover-open")) timeMenu.hidePopover();
   cancelImageSearch();
   cancelPageLoad();
   clearSelection();
@@ -373,8 +387,22 @@ function findSimilar(r) {
 function showDay(r) {
   const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(r?.taken_at || "");
   if (!m) return;
+  const range = dayRange(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  if (!range) return;
   if (viewer.open) viewer.close();
-  app.time = dayRange(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  app.time = range;
+  syncTimeButton();
+  app.pending = null;
+  $("#q").value = "";
+  openView({ mode: "recent", label: t("summary.all"), path: "/api/recent" });
+}
+
+/* 点击月份标题只看该月照片：与 showDay 一致入栈，支持 Alt+← 返回原位置 */
+function showMonth(y, m) {
+  const range = monthRange(y, m);
+  if (!range) return;
+  if (app.time && app.time.start === range.start && app.time.end === range.end) return;
+  app.time = range;
   syncTimeButton();
   app.pending = null;
   $("#q").value = "";
@@ -632,6 +660,8 @@ function renderChips() {
 
 /* ---------- 时间筛选（解析规则在 time.js） ---------- */
 
+const timeMenu = $("#time-menu");
+
 function syncTimeButton() {
   $("#time-btn").textContent = app.time ? app.time.label : t("time.any");
   $("#time-btn").classList.toggle("active", Boolean(app.time));
@@ -641,7 +671,7 @@ function syncTimeButton() {
 function setTime(range) {
   app.time = range;
   syncTimeButton();
-  if ($("#time-menu").matches(":popover-open")) $("#time-menu").hidePopover();
+  if (timeMenu.matches(":popover-open")) timeMenu.hidePopover();
   reloadView();
 }
 
@@ -674,11 +704,12 @@ function renderTimeMenu() {
     }
   }
   nodes.push(Object.assign(document.createElement("div"), { className: "label", textContent: t("time.hint") }));
-  $("#time-menu").replaceChildren(...nodes);
+  timeMenu.replaceChildren(...nodes);
 }
 
 /* ---------- 搜索框下拉建议 ---------- */
 
+const qInput = $("#q");
 const pop = $("#suggest-pop");
 let popRows = []; // 可选的行 {el, text}
 let popIndex = -1;
@@ -686,16 +717,20 @@ let popIndex = -1;
 function hideSuggest() {
   if (pop.matches(":popover-open")) pop.hidePopover();
   popIndex = -1;
+  qInput.setAttribute("aria-expanded", "false");
+  qInput.removeAttribute("aria-activedescendant");
 }
 
 function pickSuggest(text) {
-  $("#q").value = text;
+  qInput.value = text;
   submitQuery(text);
 }
 
 function suggestRow(text, removable) {
   const b = Object.assign(document.createElement("button"), { type: "button", className: "item", tabIndex: -1 });
+  b.id = `suggest-opt-${popRows.length}`;
   b.setAttribute("role", "option");
+  b.setAttribute("aria-selected", "false");
   b.append(Object.assign(document.createElement("span"), { textContent: text }));
   // 用 pointerdown 而不是 click：在输入框失去焦点、下拉关闭之前就处理
   b.addEventListener("pointerdown", (e) => {
@@ -736,7 +771,7 @@ function positionPopover(menu, anchor, alignRight = false) {
 }
 
 function renderSuggest() {
-  const q = $("#q").value.trim();
+  const q = qInput.value.trim();
   const qLow = q.toLowerCase();
   const history = loadHistory().filter((h) => !qLow || h.toLowerCase().includes(qLow)).slice(0, 8);
   const histSet = new Set(history.map((h) => h.toLowerCase()));
@@ -763,6 +798,8 @@ function renderSuggest() {
   if (!nodes.length) return hideSuggest();
   pop.replaceChildren(...nodes);
   if (!pop.matches(":popover-open")) pop.showPopover();
+  qInput.setAttribute("aria-expanded", "true");
+  qInput.removeAttribute("aria-activedescendant");
   if (!SUPPORTS_ANCHOR) {
     pop.style.width = `${$("#search-form").getBoundingClientRect().width}px`;
     positionPopover(pop, $("#search-form"), false);
@@ -772,7 +809,12 @@ function renderSuggest() {
 function moveSuggest(delta) {
   if (!popRows.length) return;
   popIndex = (popIndex + delta + popRows.length) % popRows.length;
-  popRows.forEach((r, i) => r.el.classList.toggle("active", i === popIndex));
+  popRows.forEach((r, i) => {
+    const active = i === popIndex;
+    r.el.classList.toggle("active", active);
+    r.el.setAttribute("aria-selected", String(active));
+  });
+  qInput.setAttribute("aria-activedescendant", popRows[popIndex].el.id);
   popRows[popIndex].el.scrollIntoView({ block: "nearest" });
 }
 
@@ -784,7 +826,10 @@ async function loadPage(reset = false) {
   const ctrl = new AbortController();
   pageCtrl = ctrl;
   v.loading = true;
-  if (reset) $("#grid").classList.add("stale"); // 旧结果先变淡，新结果到了再替换，避免闪白
+  if (reset) {
+    $("#grid").classList.add("stale"); // 旧结果先变淡，新结果到了再替换，避免闪白
+    setLoadingBar(true);
+  }
   updateToolbar();
   setSentinel();
   try {
@@ -817,6 +862,7 @@ async function loadPage(reset = false) {
     if (seq === pageSeq) {
       v.loading = false;
       pageCtrl = null;
+      if (reset) setLoadingBar(false);
     }
   }
   if (seq !== pageSeq || app.view !== v) return;
@@ -845,6 +891,11 @@ function monthOf(taken) {
 
 const percent = (score) => `${Math.round(score * 100)}%`;
 
+function onThumbError() {
+  this.classList.add("broken");
+  this.parentElement?.classList.add("thumb-broken");
+}
+
 function makeTile(r, i) {
   const mode = app.view?.mode;
   const tile = document.createElement("button");
@@ -857,6 +908,7 @@ function makeTile(r, i) {
   img.decoding = "async";
   img.draggable = false;
   img.alt = r.name;
+  img.addEventListener("error", onThumbError, { once: true });
   img.src = thumbUrl(r.id);
   const meta = document.createElement("span");
   meta.className = "meta";
@@ -883,7 +935,9 @@ function makeTile(r, i) {
   }
   const check = Object.assign(document.createElement("span"), { className: "check", title: t("grid.select") });
   tile.append(img, meta, check);
-  tile.classList.toggle("selected", app.selected.has(i));
+  const selected = app.selected.has(i);
+  tile.classList.toggle("selected", selected);
+  tile.setAttribute("aria-pressed", String(selected));
   if (mode === "dups") {
     const role = r.dup?.role;
     if (role === "keep" || role === "identical" || role === "near") {
@@ -1149,6 +1203,7 @@ let fullSrc = null; // 当前预览图对应的原分辨率预览 URL（加载�
 let imgLoadedFull = false;
 let infoCtrl = null;
 let groupCtrl = null;
+let groupMembers = [];
 let preloadTimer = null;
 
 const previewUrl = (r) => `${app.api}/photo/${r.id}`;
@@ -1173,7 +1228,9 @@ function formatTime(taken) {
 }
 
 function formatBytes(n) {
-  return n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;
+  if (n >= 1073741824) return `${(n / 1073741824).toFixed(2)} GB`;
+  if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(n / 1024))} KB`;
 }
 
 function openViewer(i) {
@@ -1185,6 +1242,7 @@ function openViewer(i) {
   if (!viewer.open) {
     viewer.showModal();
     viewer.focus();
+    if (toastEl.matches(":popover-open")) positionToast();
   }
   if (i >= app.view.results.length - 5) loadPage(); // 翻到已加载列表的末尾附近，先取下一页
 }
@@ -1221,9 +1279,11 @@ function renderStrip(r) {
     groupCtrl.abort();
     groupCtrl = null;
   }
+  groupMembers = [];
   const show = r.count > 1 && app.view.mode !== "dups"; // 重复照片页里整组已经平铺在列表中
   $("#v-group").hidden = !show;
   $("#v-strip").replaceChildren();
+  syncBurstBadge(r);
   if (!show) return;
   $("#v-group-label").textContent = t("viewer.burst_label", { n: r.count });
   const i = app.current;
@@ -1232,6 +1292,7 @@ function renderStrip(r) {
   getJSON(`/api/group/${r.id}`, {}, ctrl.signal)
     .then((d) => {
       if (app.current !== i) return;
+      groupMembers = d.results;
       $("#v-strip").replaceChildren(...d.results.map((m) => {
         const b = document.createElement("button");
         b.type = "button";
@@ -1239,8 +1300,9 @@ function renderStrip(r) {
         b.title = m.name;
         b.dataset.id = m.id;
         const img = document.createElement("img");
-        img.src = thumbUrl(m.id);
         img.alt = m.name;
+        img.addEventListener("error", onThumbError, { once: true });
+        img.src = thumbUrl(m.id);
         b.append(img);
         b.addEventListener("click", () => {
           showPhoto(m);
@@ -1253,8 +1315,23 @@ function renderStrip(r) {
     .catch(() => {});
 }
 
+function syncBurstBadge(r = photoAt(app.current)) {
+  const badge = $("#v-burst");
+  const show = Boolean(r && r.count > 1 && app.view?.mode !== "dups");
+  badge.hidden = !show;
+  if (!show) return;
+  const total = groupMembers.length || r.count;
+  const idx = groupMembers.findIndex((m) => m.id === app.shown?.id);
+  const pos = idx >= 0 ? idx + 1 : 1;
+  const label = t("viewer.burst_label", { n: total });
+  badge.title = label;
+  badge.setAttribute("aria-label", `${label} (${pos} / ${total})`);
+  badge.replaceChildren(STACK_SVG.cloneNode(true), `${pos} / ${total}`);
+}
+
 function markStrip() {
-  for (const b of $$("#v-strip .strip-item")) b.classList.toggle("active", Number(b.dataset.id) === app.shown.id);
+  for (const b of $$("#v-strip .strip-item")) b.classList.toggle("active", Number(b.dataset.id) === app.shown?.id);
+  syncBurstBadge();
 }
 
 function updateViewerNav() {
@@ -1270,7 +1347,8 @@ function updateViewerNav() {
 function syncViewerSelect() {
   const btn = $("#v-select");
   const r = photoAt(app.current);
-  if (!r || r.gone) {
+  // 查看连拍组内非封面成员时，列表项仍是封面图，隐藏勾选按钮以免误选封面图
+  if (!r || r.gone || app.shown?.id !== r.id) {
     btn.hidden = true;
     return;
   }
@@ -1284,7 +1362,7 @@ function syncViewerSelect() {
 
 function toggleViewerSelect() {
   const r = photoAt(app.current);
-  if (!r || r.gone) return;
+  if (!r || r.gone || app.shown?.id !== r.id) return;
   toggleSelect(app.current);
   syncViewerSelect();
 }
@@ -1433,7 +1511,7 @@ function zoomAt(x, y) {
 
 function onScrollbar(el, e) {
   const rect = el.getBoundingClientRect();
-  return e.clientX >= rect.left + el.clientWidth || e.clientY >= rect.top + el.clientHeight;
+  return e.clientX >= rect.left + el.clientLeft + el.clientWidth || e.clientY >= rect.top + el.clientTop + el.clientHeight;
 }
 
 vImg.addEventListener("pointermove", (e) => {
@@ -1566,9 +1644,12 @@ viewer.addEventListener("close", () => {
     groupCtrl.abort();
     groupCtrl = null;
   }
+  groupMembers = [];
+  $("#v-burst").hidden = true;
   setZoom(null);
   setPlaying(false);
   setFullscreen(false);
+  if (toastEl.matches(":popover-open")) positionToast();
   // 回到列表时停在最后看的那张：在预览里往后翻了很多张，不用再回头找
   const tile = tileAt(app.current);
   if (tile) {
@@ -1580,36 +1661,114 @@ $("#v-select").addEventListener("click", toggleViewerSelect);
 $("#v-play").addEventListener("click", () => setPlaying(!slideTimer));
 $("#v-full").addEventListener("click", () => setFullscreen(!fullscreen));
 $("#v-info").addEventListener("click", toggleInfo);
+$("#v-burst").addEventListener("click", toggleInfo);
 
 /* ---------- 操作 ---------- */
 
-let toastTimer;
-/* 底部提示：可带一个操作按钮；sticky 时不自动消失（等下一条提示替换） */
+const toastEl = $("#toast");
+let toastTimer = null;
+let toastDeadline = 0;
+let toastRemaining = 0;
+let toastSticky = false;
+let toastPaused = false;
+
+function positionToast() {
+  // 多选栏或底部错误横幅出现时把提示抬到它们上方，免得遮挡按钮（按实际高度算，兼容窄窗折行）
+  const blockers = [];
+  const selbar = $("#selbar");
+  if (!selbar.hidden && !viewer.open) blockers.push(selbar);
+  const banner = $("#banner");
+  if (banner.matches(":popover-open")) blockers.push(banner);
+  if (!blockers.length) {
+    toastEl.style.bottom = "";
+    return;
+  }
+  const top = Math.min(...blockers.map((b) => b.getBoundingClientRect().top));
+  toastEl.style.bottom = `${Math.max(24, Math.round(innerHeight - top + 10))}px`;
+}
+
+function scheduleToast(ms) {
+  clearTimeout(toastTimer);
+  toastTimer = null;
+  if (toastSticky || ms <= 0) return;
+  toastDeadline = Date.now() + ms;
+  toastTimer = setTimeout(() => {
+    toastTimer = null;
+    toastRemaining = 0;
+    if (toastEl.matches(":popover-open")) toastEl.hidePopover();
+  }, ms);
+}
+
+function pauseToast() {
+  if (toastSticky || toastPaused || !toastTimer) return;
+  toastPaused = true;
+  toastRemaining = Math.max(800, toastDeadline - Date.now());
+  clearTimeout(toastTimer);
+  toastTimer = null;
+}
+
+function resumeToast() {
+  if (toastSticky || !toastPaused) return;
+  if (!toastEl.matches(":popover-open")) {
+    toastPaused = false;
+    return;
+  }
+  if (toastEl.matches(":hover") || toastEl.contains(document.activeElement)) return;
+  toastPaused = false;
+  scheduleToast(toastRemaining);
+}
+
+/* 底部提示：可带一个操作按钮；sticky 时不自动消失（等下一条提示替换），悬停或聚焦按钮时暂停自动隐藏 */
 function toast(text, { action, onAction, sticky } = {}) {
   imageToastShown = false;
-  const el = $("#toast");
-  el.replaceChildren(text);
+  toastEl.replaceChildren(text);
   if (action) {
     const b = Object.assign(document.createElement("button"), { type: "button", className: "toast-action", textContent: action });
     b.addEventListener("click", () => {
-      el.hidePopover();
+      hideToast();
       onAction();
     });
-    el.append(b);
+    toastEl.append(b);
   }
-  if (el.matches(":popover-open")) el.hidePopover();
-  // 多选栏出现时提示放在它上面，免得挡住按钮（多选栏在窄窗口里会折成几行，按实际高度算）
-  const bar = $("#selbar");
-  el.style.bottom = bar.hidden ? "" : `${innerHeight - bar.getBoundingClientRect().top + 10}px`;
-  el.showPopover(); // 放在顶层，预览打开时也能看到
+  if (toastEl.matches(":popover-open")) toastEl.hidePopover();
+  positionToast();
+  toastEl.showPopover(); // 放在顶层，预览打开时也能看到
   clearTimeout(toastTimer);
-  if (!sticky) toastTimer = setTimeout(() => el.hidePopover(), action ? 6000 : 2600);
+  toastTimer = null;
+  toastSticky = Boolean(sticky);
+  toastPaused = false;
+  const ms = action ? 6000 : 2600;
+  toastRemaining = toastSticky ? 0 : ms;
+  if (!toastSticky) {
+    if (toastEl.matches(":hover")) toastPaused = true;
+    else scheduleToast(ms);
+  }
 }
 
 function hideToast() {
   clearTimeout(toastTimer);
-  if ($("#toast").matches(":popover-open")) $("#toast").hidePopover();
+  toastTimer = null;
+  toastSticky = false;
+  toastPaused = false;
+  toastRemaining = 0;
+  if (toastEl.matches(":popover-open")) toastEl.hidePopover();
 }
+
+toastEl.addEventListener("pointerenter", pauseToast);
+toastEl.addEventListener("pointerleave", resumeToast);
+toastEl.addEventListener("focusin", pauseToast);
+toastEl.addEventListener("focusout", (e) => {
+  if (e.relatedTarget && toastEl.contains(e.relatedTarget)) return;
+  queueMicrotask(resumeToast);
+});
+toastEl.addEventListener("toggle", (e) => {
+  if (e.newState === "closed" && !toastEl.matches(":popover-open")) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+    toastPaused = false;
+    toastRemaining = 0;
+  }
+});
 
 async function copyImage(r = app.shown) {
   try {
@@ -1686,30 +1845,46 @@ function markGone(tile) {
 /* ---------- 右键菜单 ---------- */
 
 const ctxMenu = $("#ctx-menu");
+let ctxReturnFocus = null;
 
-/* 在 (x, y) 弹出菜单；items 里的 null 是分隔线 */
-function showMenu(x, y, items) {
+/* 在 (x, y) 弹出菜单；items 里的 null 是分隔线，returnFocus 用于关闭后还原焦点 */
+function showMenu(x, y, items, returnFocus = null) {
+  ctxReturnFocus = returnFocus;
   ctxMenu.replaceChildren(...items.map((it) => {
     if (!it) return Object.assign(document.createElement("div"), { className: "sep" });
     const b = Object.assign(document.createElement("button"), { type: "button", className: "item", textContent: it.label });
     b.setAttribute("role", "menuitem");
     b.addEventListener("click", () => {
+      const target = ctxReturnFocus;
+      ctxReturnFocus = null;
       ctxMenu.hidePopover();
+      if (target?.isConnected) target.focus({ preventScroll: true });
       it.run();
     });
     return b;
   }));
   ctxMenu.style.left = ctxMenu.style.top = "0px";
-  ctxMenu.showPopover();
+  if (!ctxMenu.matches(":popover-open")) ctxMenu.showPopover();
   // 靠近窗口右边、下边时往回挪，整个菜单留在窗口里
   ctxMenu.style.left = `${Math.max(4, Math.min(x, innerWidth - ctxMenu.offsetWidth - 4))}px`;
   ctxMenu.style.top = `${Math.max(4, Math.min(y, innerHeight - ctxMenu.offsetHeight - 4))}px`;
-  ctxMenu.querySelector("button").focus();
+  ctxMenu.querySelector("button")?.focus();
 }
 
 function hideMenu() {
   if (ctxMenu.matches(":popover-open")) ctxMenu.hidePopover();
 }
+
+ctxMenu.addEventListener("toggle", (e) => {
+  if (e.newState !== "closed") return;
+  const target = ctxReturnFocus;
+  ctxReturnFocus = null;
+  if (!target?.isConnected) return;
+  const active = document.activeElement;
+  if (!active || active === document.body || active === viewer || ctxMenu.contains(active)) {
+    target.focus({ preventScroll: true });
+  }
+});
 
 /* 一张照片的菜单：i 是列表里的序号（在预览里右键时没有） */
 function photoMenu(r, i) {
@@ -1740,6 +1915,7 @@ function updateSelbar() {
   document.body.classList.toggle("selecting", n > 0);
   $("#sel-count").textContent = t("sel.count", { n });
   if (viewer.open) syncViewerSelect();
+  if (toastEl.matches(":popover-open")) positionToast();
 }
 
 function setSelected(i, on) {
@@ -1747,7 +1923,11 @@ function setSelected(i, on) {
   if (!r || (on && r.gone)) return; // 已经删掉的不能再选
   if (on) app.selected.set(i, r);
   else app.selected.delete(i);
-  tileAt(i)?.classList.toggle("selected", on);
+  const tile = tileAt(i);
+  if (tile) {
+    tile.classList.toggle("selected", on);
+    tile.setAttribute("aria-pressed", String(on));
+  }
 }
 
 function toggleSelect(i) {
@@ -1768,7 +1948,13 @@ function selectAllLoaded() {
 }
 
 function clearSelection() {
-  for (const i of app.selected.keys()) tileAt(i)?.classList.remove("selected");
+  for (const i of app.selected.keys()) {
+    const tile = tileAt(i);
+    if (tile) {
+      tile.classList.remove("selected");
+      tile.setAttribute("aria-pressed", "false");
+    }
+  }
   app.selected.clear();
   app.lastPick = null;
   updateSelbar();
@@ -1885,7 +2071,24 @@ function moveFocus(tile, key) {
 /* ---------- 图库设置 ---------- */
 
 const settings = $("#settings");
+const help = $("#help");
 let library = null;
+
+function closeOnBackdrop(dialog) {
+  let downOutside = false;
+  const isOutside = (e) => {
+    if (e.target !== dialog) return false;
+    const r = dialog.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  dialog.addEventListener("pointerdown", (e) => {
+    downOutside = isOutside(e);
+  });
+  dialog.addEventListener("click", (e) => {
+    if (downOutside && isOutside(e)) dialog.close();
+    downOutside = false;
+  });
+}
 
 async function sendJSON(method, path, body) {
   let res;
@@ -1990,7 +2193,7 @@ async function renderLibrary() {
     ...groups,
     ...index,
     ...statRow(t("settings.stat_model"), `${library.model}${library.device ? ` · ${library.device}` : ""}`),
-    ...statRow(t("settings.stat_last_scan"), library.last_scan || t("settings.never_scanned")),
+    ...statRow(t("settings.stat_last_scan"), library.last_scan ? formatTime(library.last_scan) : t("settings.never_scanned")),
   );
   $("#rescan").disabled = library.busy || !ready;
   $("#add-dir").disabled = !app.status || app.status.phase === "error"; // 模型还在下载时也能先加文件夹
@@ -2045,6 +2248,8 @@ async function startRescan() {
 $("#open-settings").addEventListener("click", openSettings);
 $("#status").addEventListener("click", openSettings);
 $("#settings-close").addEventListener("click", () => settings.close());
+closeOnBackdrop(settings);
+closeOnBackdrop(help);
 $("#add-dir").addEventListener("click", addDir);
 $("#rescan").addEventListener("click", startRescan);
 
@@ -2065,7 +2270,7 @@ $("#grid").addEventListener("click", (e) => {
   const month = e.target.closest(".month-link");
   if (month) {
     const [y, m] = month.dataset.month.split("-").map(Number);
-    return setTime(monthRange(y, m));
+    return showMonth(y, m);
   }
   const tile = e.target.closest(".tile");
   if (!tile) return;
@@ -2123,16 +2328,28 @@ document.addEventListener("contextmenu", (e) => {
   if (tile && !$("#grid").classList.contains("stale")) {
     const i = Number(tile.dataset.index);
     const box = tile.getBoundingClientRect();
-    showMenu(byKey ? box.left + 16 : e.clientX, byKey ? box.top + 16 : e.clientY, photoMenu(photoAt(i), i));
-  } else if (e.target === vImg && app.shown) {
-    showMenu(e.clientX, e.clientY, photoMenu(app.shown));
+    showMenu(byKey ? box.left + 16 : e.clientX, byKey ? box.top + 16 : e.clientY, photoMenu(photoAt(i), i), tile);
+  } else if (viewer.open && app.shown && (e.target === vImg || (byKey && e.target.closest("#viewer")))) {
+    const box = stage.getBoundingClientRect();
+    const ret = viewer.contains(document.activeElement) ? document.activeElement : viewer;
+    showMenu(
+      byKey ? Math.round(box.left + box.width / 2) : e.clientX,
+      byKey ? Math.round(box.top + box.height / 2) : e.clientY,
+      photoMenu(app.shown),
+      ret,
+    );
   }
 });
 ctxMenu.addEventListener("keydown", (e) => {
   const items = [...ctxMenu.querySelectorAll("button")];
+  if (!items.length) return;
   const k = items.indexOf(document.activeElement);
-  const next = { ArrowDown: items[(k + 1) % items.length], ArrowUp: items[(k - 1 + items.length) % items.length],
-    Home: items[0], End: items.at(-1) }[e.key];
+  const next = {
+    ArrowDown: items[k < 0 ? 0 : (k + 1) % items.length],
+    ArrowUp: items[k < 0 ? items.length - 1 : (k - 1 + items.length) % items.length],
+    Home: items[0],
+    End: items.at(-1),
+  }[e.key];
   if (next) {
     e.preventDefault();
     next.focus();
@@ -2150,7 +2367,6 @@ for (const btn of $$("#dup-cat button")) {
   });
 }
 $("#sel-clear").addEventListener("click", clearSelection);
-const help = $("#help");
 $("#open-help").addEventListener("click", () => {
   settings.close();
   help.showModal();
@@ -2167,22 +2383,103 @@ for (const btn of $$("#kind button")) {
 }
 $("#clear-history").addEventListener("click", () => saveHistory([]));
 $("#refresh-note").addEventListener("click", reloadView);
-$("#time-menu").addEventListener("beforetoggle", (e) => {
+timeMenu.addEventListener("beforetoggle", (e) => {
   if (e.newState === "open") renderTimeMenu();
 });
-$("#time-menu").addEventListener("toggle", (e) => {
-  if (e.newState === "open") positionPopover($("#time-menu"), $("#time-btn"), true);
+timeMenu.addEventListener("toggle", (e) => {
+  const open = e.newState === "open";
+  $("#time-btn").setAttribute("aria-expanded", String(open));
+  if (open) {
+    positionPopover(timeMenu, $("#time-btn"), true);
+    (timeMenu.querySelector(".item.current") || timeMenu.querySelector("button"))?.focus();
+  }
+});
+timeMenu.addEventListener("keydown", (e) => {
+  const items = [...timeMenu.querySelectorAll("button")];
+  if (!items.length) return;
+  const k = items.indexOf(document.activeElement);
+  const next = {
+    ArrowDown: items[k < 0 ? 0 : (k + 1) % items.length],
+    ArrowUp: items[k < 0 ? items.length - 1 : (k - 1 + items.length) % items.length],
+    Home: items[0],
+    End: items.at(-1),
+  }[e.key];
+  if (next) {
+    e.preventDefault();
+    next.focus();
+  } else if (e.key === "Tab") {
+    e.preventDefault();
+    timeMenu.hidePopover();
+    $("#time-btn").focus();
+  }
+});
+$("#time-btn").addEventListener("keydown", (e) => {
+  if (e.key === "ArrowDown" && !timeMenu.matches(":popover-open")) {
+    e.preventDefault();
+    timeMenu.showPopover();
+  }
 });
 $("#time-clear").addEventListener("click", () => setTime(null));
 
-// 搜索框：点击或输入时显示建议（不在启动自动聚焦时弹出），方向键选择，Esc 只关下拉
-const qInput = $("#q");
+// 搜索框：点击或输入时显示建议（不在启动自动聚焦时弹出），方向键选择，Esc 只关下拉；点击/拖动建议列表滚动条不误关
+let popInteracting = false;
+let suggestBlurTimer = null;
+
+function onSuggestTrack(e) {
+  return e.target === pop || onScrollbar(pop, e);
+}
+
+pop.addEventListener("pointerdown", (e) => {
+  if (onSuggestTrack(e)) {
+    popInteracting = true;
+    clearTimeout(suggestBlurTimer);
+  } else {
+    e.preventDefault();
+  }
+});
+pop.addEventListener("mousedown", (e) => {
+  if (onSuggestTrack(e)) {
+    popInteracting = true;
+    clearTimeout(suggestBlurTimer);
+  } else {
+    e.preventDefault();
+  }
+});
+window.addEventListener("pointerup", () => {
+  if (!popInteracting) return;
+  popInteracting = false;
+  if (pop.matches(":popover-open")) qInput.focus({ preventScroll: true });
+});
+window.addEventListener("pointercancel", () => {
+  popInteracting = false;
+});
+document.addEventListener("pointerdown", (e) => {
+  if (pop.matches(":popover-open") && !pop.contains(e.target) && e.target !== qInput) {
+    popInteracting = false;
+    hideSuggest();
+  }
+}, true);
+document.addEventListener("focusin", (e) => {
+  if (pop.matches(":popover-open") && !pop.contains(e.target) && e.target !== qInput) {
+    popInteracting = false;
+    hideSuggest();
+  }
+});
+
 qInput.addEventListener("click", renderSuggest);
 qInput.addEventListener("input", renderSuggest);
+qInput.addEventListener("focus", () => {
+  popInteracting = false;
+});
 qInput.addEventListener("search", () => {
   if (!qInput.value.trim()) exitSearchIfEmpty();
 });
-qInput.addEventListener("blur", () => setTimeout(hideSuggest, 100));
+qInput.addEventListener("blur", () => {
+  clearTimeout(suggestBlurTimer);
+  suggestBlurTimer = setTimeout(() => {
+    if (!popInteracting && document.activeElement !== qInput) hideSuggest();
+  }, 120);
+});
 qInput.addEventListener("keydown", (e) => {
   if (e.isComposing) return; // 中文输入法选词时不抢按键
   const open = pop.matches(":popover-open");
@@ -2217,7 +2514,12 @@ $("#v-open").addEventListener("click", () => opener("open_path", { path: app.sho
 $("#v-reveal").addEventListener("click", () => opener("reveal_item_in_dir", { paths: [app.shown.path] }));
 
 document.addEventListener("keydown", (e) => {
-  if (viewer.open || settings.open || help.open || ctxMenu.matches(":popover-open")) return;
+  if (e.key === "?" && !e.ctrlKey && !e.metaKey && !e.altKey && help.open) {
+    e.preventDefault();
+    help.close();
+    return;
+  }
+  if (viewer.open || settings.open || help.open || ctxMenu.matches(":popover-open") || timeMenu.matches(":popover-open")) return;
   const typing = e.target instanceof HTMLInputElement;
   if ((e.key === "/" && !typing) || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k")) {
     e.preventDefault();
@@ -2234,14 +2536,23 @@ document.addEventListener("keydown", (e) => {
   } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
     e.preventDefault();
     selectAllLoaded();
-  } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && !getSelection().toString()) {
+  } else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "c" && !getSelection().toString()) {
     // 多选时复制路径（剪贴板一次只能放一张图），否则复制当前这张照片
     const tile = e.target.closest?.(".tile");
-    if (app.selected.size) copySelectedPaths();
-    else if (tile) copyImage(photoAt(Number(tile.dataset.index)));
+    if (app.selected.size) {
+      e.preventDefault();
+      copySelectedPaths();
+    } else if (tile) {
+      const r = photoAt(Number(tile.dataset.index));
+      if (r && !r.gone) {
+        e.preventDefault();
+        copyImage(r);
+      }
+    }
   } else if (e.key === "Escape" && app.selected.size) {
     clearSelection();
-  } else if (e.key === "?") {
+  } else if (e.key === "?" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
     help.showModal();
   }
 });

@@ -289,6 +289,8 @@ LOCALES["zh-CN"] = {
   "help.all": "全选已加载的照片",
   "help.copy_key": "<kbd>Ctrl</kbd>+<kbd>C</kbd>",
   "help.copy": "复制这张照片（选了多张时复制它们的路径）",
+  "help.zoom_key": "<kbd>Ctrl</kbd>+滚轮 或 <kbd>Ctrl</kbd>+<kbd>±</kbd>",
+  "help.zoom": "调整缩略图大小",
   "help.esc_key": "<kbd>Esc</kbd>",
   "help.esc": "取消选择；在预览里先退出放大，再关闭",
   "help.viewer_key": "预览中 <kbd>←</kbd> <kbd>→</kbd>",
@@ -309,6 +311,7 @@ LOCALES["zh-CN"] = {
   "time.today": "今天",
   "time.yesterday": "昨天",
   "time.day_before_yesterday": "前天",
+  "time.last_week": "上周",
 
   "banner.restart": "重新启动后台服务",
   "banner.restarting": "正在重新启动后台服务…",

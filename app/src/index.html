@@ -12,7 +12,7 @@
   <header class="bar">
     <button id="home" class="brand" type="button" data-i18n="app.brand" data-i18n-title="app.home_title">Photo Search</button>
     <form id="search-form" class="search" role="search" autocomplete="off">
-      <input id="q" type="search" maxlength="200" data-i18n-placeholder="search.placeholder" data-i18n-aria-label="search.label" data-i18n-title="search.shortcut">
+      <input id="q" type="search" maxlength="200" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="suggest-pop" data-i18n-placeholder="search.placeholder" data-i18n-aria-label="search.label" data-i18n-title="search.shortcut">
       <button id="img-btn" class="img-btn" type="button" data-i18n-title="search.image_title" data-i18n-aria-label="search.image">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="9" cy="10" r="1.8"/><path d="M20.5 15.5 15.5 11 6 19.5"/>
@@ -31,6 +31,7 @@
         <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>
       </svg>
     </button>
+    <div id="load-bar" class="load-bar" aria-hidden="true"></div>
   </header>
 
   <main>
@@ -45,7 +46,7 @@
         <span data-i18n="toolbar.dups">Duplicates</span>
       </button>
       <div class="time-box">
-        <button id="time-btn" class="time-btn" type="button" popovertarget="time-menu" aria-haspopup="menu" data-i18n="time.any" data-i18n-title="toolbar.time_title">Any time</button>
+        <button id="time-btn" class="time-btn" type="button" popovertarget="time-menu" aria-haspopup="menu" aria-expanded="false" data-i18n="time.any" data-i18n-title="toolbar.time_title">Any time</button>
         <button id="time-clear" class="time-clear" type="button" hidden data-i18n-aria-label="toolbar.time_clear" data-i18n-title="toolbar.time_clear">×</button>
       </div>
       <button id="size-btn" class="icon-btn" type="button" data-i18n-aria-label="toolbar.size">
@@ -99,6 +100,7 @@
         <button class="v-tool" id="v-info" type="button" data-i18n-title="viewer.info_title" data-i18n-aria-label="viewer.info">ⓘ</button>
       </div>
       <p class="v-note" id="v-note" hidden></p>
+      <button class="v-burst" id="v-burst" type="button" hidden></button>
     </div>
     <aside class="info">
       <div class="name" id="v-name"></div>
@@ -185,6 +187,7 @@
         <dt data-i18n-html="help.range_key"></dt><dd data-i18n="help.range"></dd>
         <dt data-i18n-html="help.all_key"></dt><dd data-i18n="help.all"></dd>
         <dt data-i18n-html="help.copy_key"></dt><dd data-i18n="help.copy"></dd>
+        <dt data-i18n-html="help.zoom_key"></dt><dd data-i18n="help.zoom"></dd>
         <dt data-i18n-html="help.esc_key"></dt><dd data-i18n="help.esc"></dd>
         <dt data-i18n-html="help.viewer_key"></dt><dd data-i18n="help.viewer"></dd>
         <dt data-i18n-html="help.viewer_more_key"></dt><dd data-i18n="help.viewer_more"></dd>

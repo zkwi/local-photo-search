@@ -15,7 +15,7 @@ const LOCALE_FILES = readdirSync(new URL("../src/locales/", import.meta.url))
 function load(lang) {
   const ctx = vm.createContext({ navigator: { languages: [lang] } });
   for (const f of [...LOCALE_FILES, "i18n.js", "time.js"]) vm.runInContext(read(f), ctx, { filename: f });
-  return vm.runInContext("({ parseTime, lastDays, t, LANG, LOCALES })", ctx);
+  return vm.runInContext("({ parseTime, lastDays, dayRange, monthRange, yearRange, t, LANG, LOCALES })", ctx);
 }
 
 const zh = load("zh-CN");
@@ -98,12 +98,30 @@ test("今天、昨天、前天在月初也能跨月", () => {
     range(ts(2026, 1, 27), ts(2026, 1, 28), "Day before yesterday"));
 });
 
-test("中文：最近 N 天、周、个月、年", () => {
+test("中文：最近 N 天、周、个月、年与上周", () => {
   assert.deepEqual(parse(zh, "最近一个月 猫"), { range: range(END - 30 * 86400, END, "最近一个月"), rest: "猫" });
   assert.deepEqual(parse(zh, "近 3 天").range, range(END - 3 * 86400, END, "近3天"));
   assert.equal(parse(zh, "最近半年").range.start, END - 182.5 * 86400);
   assert.equal(parse(zh, "最近两週").range.start, END - 14 * 86400);
+  assert.deepEqual(parse(zh, "最近两个星期 猫"), { range: range(END - 14 * 86400, END, "最近两个星期"), rest: "猫" });
+  assert.equal(parse(zh, "最近兩個星期").range.start, END - 14 * 86400);
+  assert.deepEqual(parse(zh, "近 2 个星期").range, range(END - 14 * 86400, END, "近2个星期"));
   assert.deepEqual(plain(zh.lastDays(7, "最近一周", NOW)), range(END - 7 * 86400, END, "最近一周"));
+  // NOW = 2026-10-08（周四），上周为周一 2026-09-28 00:00 至本周一 2026-10-05 00:00
+  assert.deepEqual(parse(zh, "上周 爬山"), { range: range(ts(2026, 8, 28), ts(2026, 9, 5), "上周"), rest: "爬山" });
+  assert.equal(parse(en, "上周").range.label, "Last week");
+  assert.deepEqual(parse(zh, "上个星期", new Date(2026, 9, 5, 10)).range, range(ts(2026, 8, 28), ts(2026, 9, 5), "上周")); // 周一
+  assert.deepEqual(parse(zh, "上週", new Date(2026, 9, 11, 20)).range, range(ts(2026, 8, 28), ts(2026, 9, 5), "上周")); // 周日
+  assert.deepEqual(parse(zh, "上周", new Date(2026, 0, 1, 9)).range, range(ts(2025, 11, 22), ts(2025, 11, 29), "上周")); // 跨年
+});
+
+test("中文：斜杠与点分日期", () => {
+  assert.deepEqual(parse(zh, "2025/05/20 海边"), { range: range(ts(2025, 4, 20), ts(2025, 4, 21), "2025年5月20日"), rest: "海边" });
+  assert.deepEqual(parse(zh, "2025.5.20 猫"), { range: range(ts(2025, 4, 20), ts(2025, 4, 21), "2025年5月20日"), rest: "猫" });
+  assert.deepEqual(parse(zh, "在2025/05/20拍的日落"), { range: range(ts(2025, 4, 20), ts(2025, 4, 21), "2025年5月20日"), rest: "日落" });
+  assert.equal(parse(en, "2025.5.20").range.label, "May 20, 2025");
+  assert.equal(zh.parseTime("2025.5.20.1", NOW), null); // 版本号不误判
+  assert.equal(zh.parseTime("2025-05/20", NOW), null); // 混用分隔符不匹配
 });
 
 test("英文：年、月、日与 ISO 日期", () => {
@@ -145,4 +163,40 @@ test("不是时间的说法不拆", () => {
     "march of the penguins", "Austin skyline", "the past", "todays special"]) {
     assert.equal(en.parseTime(text, NOW), null, text);
   }
+});
+
+test("无效日历日不静默进位也不退化为月或年", () => {
+  for (const text of [
+    "2025-02-30", "2025-02-29", "2100-02-29", "2025/02/30", "2025.02.30",
+    "2025年2月30日", "4月31日", "4月 31日", "2月30日",
+    "Feb 30, 2025", "April 31, 2025", "31 April 2025", "April 31", "in April 31",
+  ]) {
+    assert.equal(zh.parseTime(text, NOW), null, text);
+  }
+  assert.equal(zh.dayRange(2025, 1, 30), null);
+  assert.equal(zh.dayRange(2025, 3, 31), null);
+  // 闰年 2 月 29 日合法
+  assert.equal(parse(zh, "2024-02-29").range.label, "2024年2月29日");
+  assert.equal(parse(zh, "2000-02-29").range.label, "2000年2月29日");
+  assert.equal(plain(zh.dayRange(2024, 1, 29)).label, "2024年2月29日");
+});
+
+test("年份边界约束（1990..2100）", () => {
+  assert.equal(parse(zh, "1990-01-01").range.label, "1990年1月1日");
+  assert.equal(parse(zh, "2100-12-31").range.label, "2100年12月31日");
+  assert.equal(plain(zh.monthRange(1990, 1)).label, "1990年1月");
+  assert.equal(plain(zh.monthRange(2100, 12)).label, "2100年12月");
+  for (const text of [
+    "1989-12-31", "2101-01-01", "1989/05/20", "2101.05.20",
+    "1989年5月20日", "2101年5月20日", "1989年5月", "2101年5月",
+    "1989-05", "2101-05", "1989年", "2101年", "May 20, 1989", "May 20, 2101",
+  ]) {
+    assert.equal(zh.parseTime(text, NOW), null, text);
+  }
+  assert.equal(zh.dayRange(1989, 11, 31), null);
+  assert.equal(zh.dayRange(2101, 0, 1), null);
+  assert.equal(zh.monthRange(1989, 12), null);
+  assert.equal(zh.monthRange(2101, 1), null);
+  assert.equal(zh.yearRange(1989), null);
+  assert.equal(zh.yearRange(2101), null);
 });
