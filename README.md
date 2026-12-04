@@ -59,7 +59,7 @@ Text-to-image search needs a model that puts photos and sentences into the same 
 - **Windows 10 or 11**, 64-bit, with WebView2 (built into Windows 11 and kept up to date on Windows 10) and the [Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe) that PyTorch needs (most PCs already have it; if it's missing, the app tells you).
 - **GPU (optional)**: an NVIDIA GTX 16 / RTX 20 series card or newer with 3 GB+ of memory and a recent driver (R580 or later) is recommended (measured: about 1.5 GB after loading, 2.4 GB peak while indexing). Older NVIDIA cards and other GPUs are skipped automatically and the app uses the CPU.
   Without one the app runs on the CPU. Searching is just as fast, but the first indexing is slower: about 0.05 s per photo on an RTX 4080 SUPER versus about 2 s on a Core Ultra 7 265K CPU.
-- **Disk**: about 3.3 GB for the Python environment, 1.5 GB for the model, and 30 MB per 1,000 photos for the index and thumbnails. The model and uv's package cache (about 3 GB) are kept in your user profile on drive C:, wherever the app folder is.
+- **Disk**: about 8 GB in total if installed on drive C: (about 3.3 GB for the Python environment, 3 GB for uv's package cache, and 1.5 GB for the model), plus 30 MB per 1,000 photos for the index and thumbnails. Even if you put the app folder on another drive, the model and uv's package cache still use about 4.5 GB in your user profile on drive C:.
 - **Internet** only for the first launch.
 
 ## FAQ
@@ -84,13 +84,13 @@ Text-to-image search needs a model that puts photos and sentences into the same 
 
 **Which images can I search with?** JPEG, PNG, WebP, BMP, GIF and HEIC, up to 50 MB. The picture doesn't need to be in your library; it is only used for that search and is not saved.
 
-**The interface is in the wrong language.** It follows your Windows display language. Change it in Settings → Language.
+**The interface is in the wrong language.** It follows your Windows display language. Change it in Library settings → Language.
 
 ## Privacy
 
 - Photos, thumbnails and the index stay on your computer (in the app's `index` folder) and are never uploaded.
-- Recent searches are kept only in the app's local data on this computer; remove them one by one from the search box dropdown.
-- The app never checks for updates by itself. **Settings → Check for updates** just opens the releases page in your browser.
+- Recent searches are kept only in the app's local data on this computer; remove them one by one or clear all at once with **Clear** in the search box dropdown.
+- The app never checks for updates by itself. **Library settings → Check for updates** just opens the releases page in your browser.
 - The `index` folder holds thumbnails (low-resolution copies of your photos) and `config.json` holds your folder paths, so don't share them.
 - The background service only accepts requests from this computer, and the app window can only load local content. See [SECURITY.md](SECURITY.md) for details and how to report a vulnerability.
 
@@ -130,8 +130,8 @@ The app finds its project folder by walking up from its own location, so you can
 ```powershell
 uv sync                 # Python environment with the test tools
 uv run pytest           # backend tests: no model needed, a few seconds
-uvx ruff check          # lint
-cd app; npm test        # UI strings and date parsing
+uv run ruff check       # lint
+npm --prefix app test   # UI strings and date parsing
 ```
 
 - Debug without Tauri: run `uv run python -m backend.server` and open the address printed after `READY` in a browser.
@@ -162,7 +162,7 @@ cd app; npm test        # UI strings and date parsing
 | `backend/common.py` | Configuration, model loading, index database |
 | `app/src/` | Interface (plain HTML/CSS/JS); `locales/` holds the UI strings, `time.js` parses dates in queries |
 | `app/src-tauri/` | Tauri shell: first-run setup with uv, starts and restarts the backend, single instance, window state |
-| `scripts/build_release.ps1` | Builds the release zip (also used by GitHub Actions) |
+| `scripts/` | Release packaging (`build_release.ps1`, also used by GitHub Actions), mainland China mirror launcher (`start-with-china-mirrors.cmd`), and photo sampling (`sample_photos.py`) |
 | `tests/`, `app/tests/` | Backend and interface tests |
 
 ## Acknowledgements

@@ -1,4 +1,4 @@
-#Requires -Version 7
+﻿#Requires -Version 7
 <#
 .SYNOPSIS
   打 Windows 发布包：dist/LocalPhotoSearch-<版本>-windows-x64.zip，本地和 GitHub Actions 共用（用 pwsh 7 运行）。
@@ -24,9 +24,25 @@ $dist = "$root/dist"
 $stage = "$dist/LocalPhotoSearch"
 $target = "$root/app/src-tauri/target/release-dist"
 
-# 1. 编译。--remap-path-prefix 把 cargo 缓存、rustup 和源码路径都换掉；后写的规则优先，项目目录放最后
+# 1. 编译。--remap-path-prefix 把用户目录、自定义 CARGO_HOME/RUSTUP_HOME 和源码路径都换掉；后写的规则优先，项目目录放最后
 $sep = [char]0x1f
-$env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~$sep--remap-path-prefix=$root=."
+$remapEntries = [Collections.Generic.List[string]]::new()
+$sensitivePaths = [Collections.Generic.List[string]]::new()
+$seenPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($entry in @(
+  @{ Path = $env:USERPROFILE; Alias = "~" }
+  @{ Path = $env:CARGO_HOME; Alias = "/cargo" }
+  @{ Path = $env:RUSTUP_HOME; Alias = "/rustup" }
+  @{ Path = $root; Alias = "." }
+)) {
+  if ([string]::IsNullOrWhiteSpace($entry.Path)) { continue }
+  $norm = [IO.Path]::GetFullPath($entry.Path.Trim()).TrimEnd('\', '/')
+  if (-not $norm) { continue }
+  $remapEntries.Add("--remap-path-prefix=$norm=$($entry.Alias)")
+  if ($seenPaths.Add($norm)) { $sensitivePaths.Add($norm) }
+}
+$prevRustflags = $env:CARGO_ENCODED_RUSTFLAGS
+$env:CARGO_ENCODED_RUSTFLAGS = $remapEntries -join $sep
 Push-Location "$root/app"
 try {
   npm ci
@@ -36,15 +52,19 @@ try {
   if ($LASTEXITCODE) { throw "tauri build 失败" }
 } finally {
   Pop-Location
-  $env:CARGO_ENCODED_RUSTFLAGS = $null
+  $env:CARGO_ENCODED_RUSTFLAGS = $prevRustflags
 }
-$exe = Get-ChildItem "$target/release" -Filter *.exe | Select-Object -First 1
+$exePath = "$target/release/local-photo-search.exe"
+if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+  throw "未找到编译产物：$exePath"
+}
+$exe = Get-Item -LiteralPath $exePath
 
-# 2. 隐私检查：exe 里不能出现本机的用户目录或项目目录。UTF-8 和 UTF-16（奇偶两种对齐）都查，斜杠方向也都查
+# 2. 隐私检查：exe 里不能出现本机的用户目录、工具链目录或项目目录。UTF-8 和 UTF-16（奇偶两种对齐）都查，斜杠方向也都查
 $bytes = [IO.File]::ReadAllBytes($exe.FullName)
 $text = [Text.Encoding]::UTF8.GetString($bytes) + [Text.Encoding]::Unicode.GetString($bytes) +
   [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1)
-foreach ($path in @($env:USERPROFILE, $root)) {
+foreach ($path in $sensitivePaths) {
   foreach ($form in @($path, $path.Replace("\", "/"))) {
     if ($text.IndexOf($form, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "exe 里含有本机路径：$form" }
   }
@@ -53,9 +73,18 @@ foreach ($path in @($env:USERPROFILE, $root)) {
 # 3. 组装发布目录：只放运行需要的文件，不带 index/、config.json 等个人数据
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory "$stage/backend" | Out-Null
-Copy-Item $exe.FullName "$stage/Local Photo Search.exe"
-$uv = (Get-Command uv).Source
-Copy-Item $uv "$stage/uv.exe"
+Copy-Item -LiteralPath $exe.FullName "$stage/Local Photo Search.exe"
+$uv = (Get-Command uv -CommandType Application -ErrorAction Stop).Source
+if ([IO.Path]::GetExtension($uv) -ine ".exe") {
+  throw "找到的 uv 不是 .exe 可执行文件：$uv"
+}
+Copy-Item -LiteralPath $uv "$stage/uv.exe"
+$uvVersionOut = & "$stage/uv.exe" --version 2>&1
+if ($LASTEXITCODE) {
+  throw "复制后的 uv.exe 无法运行（可能复制了 shim 包装器）：$uvVersionOut"
+}
+$uvVersion = [regex]::Match("$uvVersionOut", '(?m)^uv\s+(\S+)').Groups[1].Value
+if (-not $uvVersion) { throw "无法解析 uv 版本：$uvVersionOut" }
 Copy-Item "$root/backend/*.py" "$stage/backend/"
 foreach ($f in "pyproject.toml", "uv.lock", "LICENSE", "README.md", "README.zh-CN.md", "config.example.json") {
   Copy-Item "$root/$f" "$stage/$f"
@@ -73,14 +102,16 @@ $texts = [ordered]@{}
 foreach ($c in $crates) {
   $dir = Split-Path $c.manifest_path
   foreach ($f in Get-ChildItem $dir -File | Where-Object { $_.Name -match '^(LICEN[CS]E|COPYING|NOTICE|UNLICENSE)' }) {
-    $body = (Get-Content $f.FullName -Raw).Trim()
+    $raw = Get-Content $f.FullName -Raw
+    $body = "$raw".Trim()
+    if (-not $body) { continue }
     if (-not $texts.Contains($body)) { $texts[$body] = [Collections.Generic.List[string]]::new() }
     $texts[$body].Add("$($c.name) $($c.version)")
   }
 }
-$uvVersion = ((& $uv --version) -split ' ')[1]
 try {
-  $uvLicense = (Invoke-WebRequest "https://raw.githubusercontent.com/astral-sh/uv/$uvVersion/LICENSE-MIT" -UseBasicParsing).Content.Trim()
+  $uvLicense = (Invoke-WebRequest "https://raw.githubusercontent.com/astral-sh/uv/$uvVersion/LICENSE-MIT" -TimeoutSec 30).Content.Trim()
+  if (-not $uvLicense) { throw "响应内容为空" }
 } catch {
   if ($env:CI) { throw "取不到 uv 的许可证：$_" }
   $uvLicense = "MIT License — https://github.com/astral-sh/uv/blob/$uvVersion/LICENSE-MIT"
@@ -104,6 +135,29 @@ foreach ($body in $texts.Keys) {
 }
 [IO.File]::WriteAllText("$stage/THIRD_PARTY_NOTICES.txt", $out.ToString(), [Text.UTF8Encoding]::new($false))
 
+# 打包前冒烟检查：确保发布目录里必需文件齐全且非空
+$requiredStageFiles = @(
+  "Local Photo Search.exe",
+  "uv.exe",
+  "pyproject.toml",
+  "uv.lock",
+  "LICENSE",
+  "README.md",
+  "README.zh-CN.md",
+  "config.example.json",
+  "Start with China mirrors.cmd",
+  "THIRD_PARTY_NOTICES.txt",
+  "backend/server.py",
+  "backend/indexer.py",
+  "backend/common.py"
+)
+foreach ($rel in $requiredStageFiles) {
+  $p = Join-Path $stage $rel
+  if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Item -LiteralPath $p).Length -eq 0) {
+    throw "发布目录缺少必需文件或文件为空：$rel"
+  }
+}
+
 # 5. 打包、校验和、发布说明（取 CHANGELOG 里这个版本的一节，没有就取 Unreleased）
 $zip = "$dist/$name.zip"
 if (Test-Path $zip) { Remove-Item $zip }
@@ -111,11 +165,11 @@ Compress-Archive -Path $stage -DestinationPath $zip
 $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
 "$hash  $name.zip" | Set-Content "$dist/SHA256SUMS.txt" -Encoding utf8NoBOM
 $changelog = Get-Content "$root/CHANGELOG.md" -Raw
-$section = [regex]::Match($changelog, "(?ms)^## \[$([regex]::Escape($version))\][^\n]*\n(.*?)(?=^## |\z)")
+$section = [regex]::Match($changelog, "(?ms)^## \[$([regex]::Escape($version))\][^\n]*\n(.*?)(?=^## |^\[[^\]]+\]: |\z)")
 if (-not $section.Success) {
   # 正式发布必须有这个版本自己的一节，免得把“未发布”的说明发出去
   if ($env:GITHUB_REF_NAME -like "v*") { throw "CHANGELOG.md 里没有 ## [$version] 这一节" }
-  $section = [regex]::Match($changelog, "(?ms)^## \[Unreleased\][^\n]*\n(.*?)(?=^## |\z)")
+  $section = [regex]::Match($changelog, "(?ms)^## \[Unreleased\][^\n]*\n(.*?)(?=^## |^\[[^\]]+\]: |\z)")
 }
 $notes = @"
 **Download** ``$name.zip``, extract it to a normal folder (not Program Files), and double-click **Local Photo Search.exe**.

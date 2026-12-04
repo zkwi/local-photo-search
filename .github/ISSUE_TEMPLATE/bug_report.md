@@ -14,6 +14,7 @@ about: Something doesn't work as expected / 程序出了问题
 - Windows version / Windows 版本:
 - GPU (or CPU only) / 显卡（或只用 CPU）:
 - App version (bottom of Library settings) / 版本（图库设置最下方）:
+- First-launch network / mirror (if setup failed: direct, China mirrors, or proxy) / 首次启动网络环境（如环境或模型准备失败：直连、国内镜像脚本或代理）:
 
 **Log / 日志**
 

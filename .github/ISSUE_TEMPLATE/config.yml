@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security vulnerability / 安全漏洞报告
+    url: https://github.com/zkwi/local-photo-search/security/advisories/new
+    about: Report security issues privately instead of opening a public issue / 私下报告安全问题，不要在公开 issue 中提交

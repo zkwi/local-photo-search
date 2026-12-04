@@ -2,6 +2,8 @@
 
 Notable changes to this project. The format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
 ## [0.4.0] - 2026-10-08
 
 ### Added
@@ -65,3 +67,9 @@ The first public release.
 - `Start with China mirrors.cmd` for a faster first launch in mainland China.
 - Upgrade in place: extract a new version over the old folder; if its Python dependencies changed, the first launch updates them.
 - Privacy and security: the background service only accepts requests addressed to this computer, the app window has a strict Content Security Policy, and no usage statistics are sent to Hugging Face.
+
+[Unreleased]: https://github.com/zkwi/local-photo-search/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/zkwi/local-photo-search/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/zkwi/local-photo-search/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/zkwi/local-photo-search/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/zkwi/local-photo-search/releases/tag/v0.1.0

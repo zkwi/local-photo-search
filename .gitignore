@@ -3,6 +3,7 @@ data/
 index/
 config.json
 *.log
+sample_manifest.csv
 
 # 环境与构建产物
 dist/
@@ -13,6 +14,10 @@ __pycache__/
 app/node_modules/
 app/src-tauri/target/
 app/src-tauri/gen/
+
+# 系统缩略图与目录元数据
+Thumbs.db
+.DS_Store
 
 # 浏览器自动化工具的临时文件
 .playwright-cli/

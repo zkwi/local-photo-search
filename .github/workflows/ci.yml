@@ -1,10 +1,17 @@
-# 每次推送到 main 和每个 PR：后端测试、代码检查、界面测试（都不需要下载模型）
+# 每次推送到 main 和每个 PR：后端测试、代码检查、界面测试、Rust 桌面壳检查（都不需要下载模型）
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -14,16 +21,36 @@ jobs:
       # setup-uv 从 v8 起不再提供 @v10 这类浮动标签，必须写完整版本
       - uses: astral-sh/setup-uv@v10.2.0
         with:
+          version: "0.12.22"
           enable-cache: true
       - name: Install Python dependencies
         run: uv sync --locked
       - name: Backend tests
         run: uv run pytest
       - name: Lint
-        run: uvx ruff@0.16.10 check # 固定版本：ruff 新增规则不会让 CI 突然变红
+        run: uv run ruff check
       - uses: actions/setup-node@v7
         with:
           node-version: 22
       - name: UI tests
-        working-directory: app
-        run: npm test
+        run: npm --prefix app test
+
+  rust:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: app/src-tauri
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri -> target
+      - name: Check
+        run: cargo check --locked
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked

@@ -57,7 +57,7 @@
 - **Windows 10 或 11**，64 位，需要 WebView2（Windows 11 自带，Windows 10 会随系统更新安装），以及 PyTorch 需要的 [Microsoft Visual C++ 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)（大多数电脑已经装过；缺的话程序会提示）。
 - **显卡（可选）**：推荐 GTX 16 / RTX 20 系列或更新、显存 3 GB 以上的 NVIDIA 显卡，驱动 R580 或更新（实测加载后约占 1.5 GB，建索引时峰值约 2.4 GB）。更老的 NVIDIA 显卡和其他显卡会自动跳过，改用 CPU。
   没有也能用 CPU 运行，搜索一样快，只是第一次建索引慢一些：RTX 4080 SUPER 每张约 0.05 秒，Core Ultra 7 265K（纯 CPU）每张约 2 秒。
-- **磁盘**：Python 环境约 3.3 GB，模型约 1.5 GB，索引和缩略图每千张约 30 MB。无论程序放在哪个盘，模型和 uv 的组件缓存（约 3 GB）都存在 C 盘的用户目录里。
+- **磁盘**：装在 C 盘总共约需 8 GB（Python 环境约 3.3 GB、uv 组件缓存约 3 GB、模型约 1.5 GB），索引和缩略图每千张另需约 30 MB。即使程序放在其他盘，模型和 uv 的组件缓存仍会占用 C 盘用户目录约 4.5 GB。
 - **网络**：只有首次启动需要。
 
 ## 常见问题
@@ -87,7 +87,7 @@
 ## 隐私
 
 - 照片、缩略图和索引都只保存在本机（程序文件夹里的 `index`），不会上传。
-- 最近搜索只记录在本机的应用数据里，可在搜索框下拉中逐条删除。
+- 最近搜索只记录在本机的应用数据里，可在搜索框下拉中逐条删除，或点“清除”一键清空。
 - 程序不会自己检查更新。“图库设置 → 检查更新”只是用浏览器打开发布页。
 - `index` 里的缩略图相当于照片的低清副本，`config.json` 里有照片文件夹路径，分享时不要带上这两项。
 - 后台服务只接受本机的请求，程序窗口也只能加载本地内容。详情和漏洞报告方式见 [SECURITY.md](SECURITY.md)。
@@ -128,8 +128,8 @@ npx tauri build         # 第一次编译要几分钟
 ```powershell
 uv sync                 # 带测试工具的 Python 环境
 uv run pytest           # 后端测试：不需要模型，几秒跑完
-uvx ruff check          # 代码检查
-cd app; npm test        # 界面文案与时间解析的测试
+uv run ruff check       # 代码检查
+npm --prefix app test   # 界面文案与时间解析的测试
 ```
 
 - 不经 Tauri 调试：运行 `uv run python -m backend.server`，用浏览器打开输出里 `READY` 后面的地址。
@@ -162,7 +162,7 @@ cd app; npm test        # 界面文案与时间解析的测试
 | `backend/common.py` | 配置、模型加载、索引库 |
 | `app/src/` | 界面（原生 HTML/CSS/JS），`locales/` 是各语言文案，`time.js` 解析搜索词里的时间 |
 | `app/src-tauri/` | Tauri 外壳：首次运行用 uv 准备环境、启动和重启后端、单实例、记住窗口 |
-| `scripts/build_release.ps1` | 打发布包（GitHub Actions 也用它） |
+| `scripts/` | 打包脚本（`build_release.ps1`，GitHub Actions 也用它）、国内镜像启动脚本（`start-with-china-mirrors.cmd`）与照片抽样脚本（`sample_photos.py`） |
 | `tests/`、`app/tests/` | 后端与界面测试 |
 
 ## 致谢

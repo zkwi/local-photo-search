@@ -18,7 +18,12 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["pytest>=9"]
+dev = [
+    "pytest>=9",
+    "httpx>=0.28",
+    # 固定 ruff 版本：新增规则不会让本地和 CI 突然变红
+    "ruff==0.16.10",
+]
 
 [tool.uv]
 package = false
