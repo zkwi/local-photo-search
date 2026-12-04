@@ -76,6 +76,9 @@ test("中文：年、月、日", () => {
 });
 
 test("中文：今年、去年、上个月、只说几月", () => {
+  assert.deepEqual(parse(zh, "去年5月20日 海边"), { range: range(ts(2025, 4, 20), ts(2025, 4, 21), "2025年5月20日"), rest: "海边" });
+  assert.deepEqual(parse(zh, "今年3月1日 猫"), { range: range(ts(2026, 2, 1), ts(2026, 2, 2), "2026年3月1日"), rest: "猫" });
+  assert.deepEqual(parse(zh, "前年12月31号 烟花"), { range: range(ts(2024, 11, 31), ts(2025, 0, 1), "2024年12月31日"), rest: "烟花" });
   assert.deepEqual(parse(zh, "去年5月 海边"), { range: range(ts(2025, 4), ts(2025, 5), "2025年5月"), rest: "海边" });
   assert.deepEqual(parse(zh, "前年拍的烟花"), { range: range(ts(2024, 0), ts(2025, 0), "2024年"), rest: "烟花" });
   assert.equal(parse(zh, "这个月").range.label, "2026年10月");
@@ -109,10 +112,14 @@ test("中文：最近 N 天、周、个月、年与上周", () => {
   assert.deepEqual(plain(zh.lastDays(7, "最近一周", NOW)), range(END - 7 * 86400, END, "最近一周"));
   // NOW = 2026-10-08（周四），上周为周一 2026-09-28 00:00 至本周一 2026-10-05 00:00
   assert.deepEqual(parse(zh, "上周 爬山"), { range: range(ts(2026, 8, 28), ts(2026, 9, 5), "上周"), rest: "爬山" });
+  assert.deepEqual(parse(zh, "上周 海边"), { range: range(ts(2026, 8, 28), ts(2026, 9, 5), "上周"), rest: "海边" });
   assert.equal(parse(en, "上周").range.label, "Last week");
   assert.deepEqual(parse(zh, "上个星期", new Date(2026, 9, 5, 10)).range, range(ts(2026, 8, 28), ts(2026, 9, 5), "上周")); // 周一
   assert.deepEqual(parse(zh, "上週", new Date(2026, 9, 11, 20)).range, range(ts(2026, 8, 28), ts(2026, 9, 5), "上周")); // 周日
   assert.deepEqual(parse(zh, "上周", new Date(2026, 0, 1, 9)).range, range(ts(2025, 11, 22), ts(2025, 11, 29), "上周")); // 跨年
+  for (const text of ["上周末 海边", "上周五 聚餐", "上星期天 公园", "上周刊 封面"]) {
+    assert.equal(zh.parseTime(text, NOW), null, text);
+  }
 });
 
 test("中文：斜杠与点分日期", () => {
@@ -168,7 +175,7 @@ test("不是时间的说法不拆", () => {
 test("无效日历日不静默进位也不退化为月或年", () => {
   for (const text of [
     "2025-02-30", "2025-02-29", "2100-02-29", "2025/02/30", "2025.02.30",
-    "2025年2月30日", "4月31日", "4月 31日", "2月30日",
+    "2025年2月30日", "去年2月30日", "今年4月31日", "4月31日", "4月 31日", "2月30日",
     "Feb 30, 2025", "April 31, 2025", "31 April 2025", "April 31", "in April 31",
   ]) {
     assert.equal(zh.parseTime(text, NOW), null, text);

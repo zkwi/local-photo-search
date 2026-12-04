@@ -195,13 +195,14 @@ async function pollStatus(epoch) {
   }
   // 新照片加入索引（建索引时每 20 秒左右一批，或扫描结束）：首页还不满一页（第一次建索引）时直接刷新；
   // 已经满屏了就只提示，免得正在看的照片隔一会儿跳一下。整个任务结束时停在顶部的话再刷新一次；
-  // 大图预览打开期间不静默替换底层列表，只提示刷新，防止当前索引错位
+  // 大图预览打开或多选期间不静默替换底层列表，只提示刷新，防止当前索引错位或清空勾选
   const grew = prev && s.count !== prev.count;
   const finished = prev?.task && !s.task;
   if ((grew || finished) && app.view?.mode === "recent" && !app.stack.length) {
     const shouldReload = app.view.results.length < PAGE || (finished && window.scrollY < 200);
-    if (shouldReload && !viewer.open) reloadView();
-    else if (grew || (shouldReload && viewer.open)) {
+    const defer = viewer.open || app.selected.size > 0;
+    if (shouldReload && !defer) reloadView();
+    else if (grew || (shouldReload && defer)) {
       if (grew || $("#refresh-note").hidden) {
         $("#refresh-note").textContent = grew && s.count > prev.count ? t("toolbar.refresh_note") : t("toolbar.refresh_updated");
       }
@@ -713,8 +714,12 @@ const qInput = $("#q");
 const pop = $("#suggest-pop");
 let popRows = []; // 可选的行 {el, text}
 let popIndex = -1;
+let popInteracting = false;
+let suggestBlurTimer = null;
 
 function hideSuggest() {
+  popInteracting = false;
+  clearTimeout(suggestBlurTimer);
   if (pop.matches(":popover-open")) pop.hidePopover();
   popIndex = -1;
   qInput.setAttribute("aria-expanded", "false");
@@ -734,12 +739,15 @@ function suggestRow(text, removable) {
   b.append(Object.assign(document.createElement("span"), { textContent: text }));
   // 用 pointerdown 而不是 click：在输入框失去焦点、下拉关闭之前就处理
   b.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
     e.preventDefault();
+    e.stopPropagation();
     pickSuggest(text);
   });
   if (removable) {
     const x = Object.assign(document.createElement("span"), { className: "remove", textContent: "×", title: t("suggest.remove") });
     x.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
       saveHistory(loadHistory().filter((h) => h !== text));
@@ -1233,6 +1241,15 @@ function formatBytes(n) {
   return `${Math.max(1, Math.round(n / 1024))} KB`;
 }
 
+function ensureViewerFocus() {
+  if (!viewer.open || ctxMenu.matches(":popover-open")) return;
+  const active = document.activeElement;
+  const lost = !active || !viewer.contains(active)
+    || (active !== viewer && (active.disabled || active.closest("[hidden]")
+      || active.getClientRects().length === 0 || getComputedStyle(active).visibility === "hidden"));
+  if (lost) viewer.focus({ preventScroll: true });
+}
+
 function openViewer(i) {
   const r = photoAt(i);
   if (!r) return;
@@ -1241,9 +1258,10 @@ function openViewer(i) {
   renderStrip(r);
   if (!viewer.open) {
     viewer.showModal();
-    viewer.focus();
+    viewer.focus({ preventScroll: true });
     if (toastEl.matches(":popover-open")) positionToast();
   }
+  ensureViewerFocus();
   if (i >= app.view.results.length - 5) loadPage(); // 翻到已加载列表的末尾附近，先取下一页
 }
 
@@ -1284,6 +1302,7 @@ function renderStrip(r) {
   $("#v-group").hidden = !show;
   $("#v-strip").replaceChildren();
   syncBurstBadge(r);
+  ensureViewerFocus();
   if (!show) return;
   $("#v-group-label").textContent = t("viewer.burst_label", { n: r.count });
   const i = app.current;
@@ -1311,6 +1330,7 @@ function renderStrip(r) {
         return b;
       }));
       markStrip();
+      ensureViewerFocus();
     })
     .catch(() => {});
 }
@@ -1342,6 +1362,7 @@ function updateViewerNav() {
   $("#v-counter").textContent = `${i + 1} / ${total}`;
   $("#v-prev").disabled = i <= 0;
   $("#v-next").disabled = i >= v.results.length - 1;
+  ensureViewerFocus();
 }
 
 function syncViewerSelect() {
@@ -1350,6 +1371,7 @@ function syncViewerSelect() {
   // 查看连拍组内非封面成员时，列表项仍是封面图，隐藏勾选按钮以免误选封面图
   if (!r || r.gone || app.shown?.id !== r.id) {
     btn.hidden = true;
+    ensureViewerFocus();
     return;
   }
   btn.hidden = false;
@@ -1358,6 +1380,7 @@ function syncViewerSelect() {
   btn.setAttribute("aria-pressed", String(on));
   btn.title = on ? t("viewer.deselect_title") : t("viewer.select_title");
   btn.setAttribute("aria-label", on ? t("viewer.deselect") : t("viewer.select"));
+  ensureViewerFocus();
 }
 
 function toggleViewerSelect() {
@@ -1459,10 +1482,12 @@ function setZoom(z) {
       vImg.src = fullSrc;
       imgLoadedFull = true;
     }
+    ensureViewerFocus();
     return;
   }
   const r = app.shown;
   if (!r || !vImg.naturalWidth || !vImg.naturalHeight) return setZoom(null);
+  ensureViewerFocus();
   const center = () => {
     if (zoom !== z || app.shown !== r) return;
     const nw = vImg.naturalWidth;
@@ -1511,6 +1536,7 @@ function zoomAt(x, y) {
 
 function onScrollbar(el, e) {
   const rect = el.getBoundingClientRect();
+  if (!rect.width || !rect.height) return false;
   return e.clientX >= rect.left + el.clientLeft + el.clientWidth || e.clientY >= rect.top + el.clientTop + el.clientHeight;
 }
 
@@ -1603,6 +1629,7 @@ function toggleInfo() {
   viewer.classList.toggle("bare", bare);
   $("#v-info").classList.toggle("on", !bare);
   savePrefs({ bareViewer: bare });
+  ensureViewerFocus();
 }
 
 viewer.addEventListener("keydown", (e) => {
@@ -1984,6 +2011,7 @@ async function revealSelected() {
 }
 
 let exporting = false;
+const EXPORT_CHUNK = 2500; // 后端 ExportRequest.ids 上限 5000，分片提交避免超限 422
 
 async function exportSelected() {
   if (exporting) return;
@@ -2012,11 +2040,25 @@ async function exportSelected() {
         : confirm(`${question}\n${t("export.confirm_hint")}`);
     }
     toast(t("export.running"), { sticky: true });
-    const d = await sendJSON("POST", "/api/export", { ids: selIds, dest, include_groups: includeGroups });
-    const parts = [t("export.done", { n: d.copied })];
-    if (d.skipped) parts.push(t("export.skipped", { n: d.skipped }));
-    if (d.failed.length) parts.push(t("export.failed_count", { n: d.failed.length }));
-    const open = { action: t("export.open_folder"), onAction: () => opener("open_path", { path: d.dest }) };
+    let copied = 0;
+    let skipped = 0;
+    const failed = [];
+    let outDest = dest;
+    for (let offset = 0; offset < selIds.length; offset += EXPORT_CHUNK) {
+      const d = await sendJSON("POST", "/api/export", {
+        ids: selIds.slice(offset, offset + EXPORT_CHUNK),
+        dest,
+        include_groups: includeGroups,
+      });
+      copied += d.copied || 0;
+      skipped += d.skipped || 0;
+      if (Array.isArray(d.failed)) failed.push(...d.failed);
+      if (d.dest) outDest = d.dest;
+    }
+    const parts = [t("export.done", { n: copied })];
+    if (skipped) parts.push(t("export.skipped", { n: skipped }));
+    if (failed.length) parts.push(t("export.failed_count", { n: failed.length }));
+    const open = { action: t("export.open_folder"), onAction: () => opener("open_path", { path: outDest }) };
     toast(parts.join(t("export.sep")), tauri ? open : {});
     if (app.view === v && app.selected.size === selSet.size && [...app.selected.values()].every((r) => selSet.has(r.id))) {
       clearSelection();
@@ -2422,14 +2464,18 @@ $("#time-btn").addEventListener("keydown", (e) => {
 $("#time-clear").addEventListener("click", () => setTime(null));
 
 // 搜索框：点击或输入时显示建议（不在启动自动聚焦时弹出），方向键选择，Esc 只关下拉；点击/拖动建议列表滚动条不误关
-let popInteracting = false;
-let suggestBlurTimer = null;
-
 function onSuggestTrack(e) {
   return e.target === pop || onScrollbar(pop, e);
 }
 
+function endPopInteract() {
+  if (!popInteracting) return;
+  popInteracting = false;
+  if (pop.matches(":popover-open")) qInput.focus({ preventScroll: true });
+}
+
 pop.addEventListener("pointerdown", (e) => {
+  if (!pop.matches(":popover-open")) return;
   if (onSuggestTrack(e)) {
     popInteracting = true;
     clearTimeout(suggestBlurTimer);
@@ -2438,6 +2484,7 @@ pop.addEventListener("pointerdown", (e) => {
   }
 });
 pop.addEventListener("mousedown", (e) => {
+  if (!pop.matches(":popover-open")) return;
   if (onSuggestTrack(e)) {
     popInteracting = true;
     clearTimeout(suggestBlurTimer);
@@ -2445,13 +2492,10 @@ pop.addEventListener("mousedown", (e) => {
     e.preventDefault();
   }
 });
-window.addEventListener("pointerup", () => {
-  if (!popInteracting) return;
-  popInteracting = false;
-  if (pop.matches(":popover-open")) qInput.focus({ preventScroll: true });
-});
-window.addEventListener("pointercancel", () => {
-  popInteracting = false;
+window.addEventListener("pointerup", endPopInteract);
+window.addEventListener("mouseup", endPopInteract);
+window.addEventListener("pointercancel", (e) => {
+  if (e.pointerType !== "mouse") popInteracting = false;
 });
 document.addEventListener("pointerdown", (e) => {
   if (pop.matches(":popover-open") && !pop.contains(e.target) && e.target !== qInput) {

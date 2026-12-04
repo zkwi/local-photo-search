@@ -733,6 +733,7 @@ kbd {
   right: anchor(right);
   position-try-fallbacks: flip-inline, flip-block, flip-inline flip-block;
   min-width: 210px;
+  max-width: min(280px, calc(100vw - 16px));
   max-height: 60vh;
   margin-top: 6px;
   overflow: auto;
