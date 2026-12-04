@@ -2,7 +2,9 @@
 import asyncio
 import io
 import json
+import os
 import threading
+import time
 from collections import OrderedDict
 
 import httpx
@@ -458,3 +460,413 @@ def test_info_endpoint_online_offline_and_error_fallback(ready, tmp_path, monkey
     assert call("GET", "/api/info/2") == (200, {"bytes": 4_321_000, "camera": None})
     assert call("GET", "/api/info/3") == (200, {"bytes": broken.stat().st_size, "camera": None})
     assert call("GET", "/api/info/999") == (404, {"detail": {"code": "photo_not_found"}})
+
+
+def test_save_photo_dirs_atomic_write_and_cleanup(tmp_path, monkeypatch):
+    """save_photo_dirs 原子替换 config.json：保留其他字段、不留临时文件、替换失败时不破坏原文件。"""
+    from backend import common
+
+    cfg_path = tmp_path / "config.json"
+    original = {"photo_dirs": [str(tmp_path / "old")], "index_dir": "index", "model": "google/embeddinggemma-2"}
+    cfg_path.write_text(json.dumps(original), encoding="utf-8")
+    monkeypatch.setattr(common, "CONFIG_PATH", cfg_path)
+
+    new_dirs = [str(tmp_path / "new")]
+    common.save_photo_dirs(new_dirs)
+    saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert saved == {**original, "photo_dirs": new_dirs}
+    assert list(tmp_path.iterdir()) == [cfg_path]  # 无残留临时文件
+
+    # 模拟 os.replace 失败：原文件完好且临时文件被清理
+    def boom(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", boom)
+    with pytest.raises(OSError, match="disk full"):
+        common.save_photo_dirs([str(tmp_path / "broken")])
+    assert json.loads(cfg_path.read_text(encoding="utf-8")) == saved
+    assert list(tmp_path.iterdir()) == [cfg_path]
+
+
+def test_build_snapshot_tolerates_invalid_years(library, monkeypatch):
+    """taken_at 含异常年份字符串时，build_snapshot 不应因 int() 崩溃，仅统计合法 4 位年份。"""
+    from backend import server
+    from backend.common import open_db
+
+    _, cfg = library
+    con = open_db(cfg["index_dir"])
+    try:
+        emb = np.array([1.0, 0.0], dtype=np.float16).tobytes()
+        rows = [
+            (1, "/p/ok.jpg", "2025-05-01 10:00:00"),
+            (2, "/p/bad1.jpg", "bad-date"),
+            (3, "/p/bad2.jpg", "20a4-01-01 00:00:00"),
+            (4, "/p/bad3.jpg", "0000-00-00 00:00:00"),
+            (5, "/p/bad4.jpg", "²³⁴⁵-01-01 00:00:00"),
+            (6, "/p/short.jpg", "20"),
+            (7, "/p/none.jpg", None),
+        ]
+        for pid, path, taken in rows:
+            con.execute(
+                "INSERT INTO photos(id, path, size, mtime_ns, width, height, taken_at, embedding) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (pid, path, 100, 1, 10, 10, taken, emb),
+            )
+        con.commit()
+    finally:
+        con.close()
+
+    monkeypatch.setattr(server, "CFG", cfg)
+    snap = server.build_snapshot(with_vectors=False)
+    assert len(snap.ids) == 7
+    assert snap.years == [[2025, 1]]
+
+
+def test_index_new_avoids_duplicate_full_snapshots_and_reuses_timestamps(library, monkeypatch):
+    """index_new 编码并分组后只做一次完整 build_snapshot(with_vectors=True)，分组后复用已有向量与时间戳。"""
+    from backend import server
+    from backend.common import open_db
+    from backend.indexer import sync_files
+
+    photos, cfg = library
+    make_photo(photos / "a.jpg", color=(100, 120, 140), taken="2025:05:01 10:00:00")
+    make_photo(photos / "b.jpg", color=(100, 120, 140), taken="2025:05:01 10:00:10")
+    con = open_db(cfg["index_dir"])
+    try:
+        sync = sync_files(con, cfg)
+        assert sync["pending"] == 2
+
+        class SameVecModel:
+            device = torch.device("cpu")
+
+            def encode(self, items, **kw):
+                return np.tile(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), (len(items), 1))
+
+        monkeypatch.setattr(server, "CFG", cfg)
+        monkeypatch.setattr(server.S, "model", SameVecModel())
+        monkeypatch.setattr(server.S, "bg", torch.tensor([[0.0, 1.0, 0.0, 0.0]]))
+        monkeypatch.setattr(server.S, "cancel_scan", threading.Event())
+        monkeypatch.setattr(server.S, "snap", server.build_snapshot(with_vectors=True))
+
+        snap_calls = []
+        real_build = server.build_snapshot
+
+        def spy_build(with_vectors):
+            snap_calls.append(with_vectors)
+            return real_build(with_vectors)
+
+        ts_calls = []
+        real_ts = server.timestamp
+
+        def spy_ts(val):
+            ts_calls.append(val)
+            return real_ts(val)
+
+        monkeypatch.setattr(server, "build_snapshot", spy_build)
+        monkeypatch.setattr(server, "timestamp", spy_ts)
+
+        server.index_new(con, sync)
+        assert snap_calls == [True]  # 编码后仅建 1 次完整快照；分组后不再背靠背重读全量向量
+        assert len(ts_calls) == 2  # 仅在唯一的 build_snapshot 中解析 2 张照片的时间戳，分组不重复解析
+        assert len(server.S.snap.ids) == 2
+        assert len(server.S.snap.members) == 1  # 两张相似连拍已并入同一组
+        assert len(server.S.snap.folded["all"]) == 1
+        assert server.S.snap.dups is None
+    finally:
+        con.close()
+
+
+def test_boot_clears_task_before_loader_join_and_start_rescan_error_state(library, monkeypatch):
+    """boot 在 loader.join 前清掉 S.task；rescan 先设 task 再启线程；start_rescan 在 error 状态返回 500。"""
+    from backend import server
+
+    _, cfg = library
+    monkeypatch.setattr(server, "CFG", cfg)
+
+    # 1) POST /api/rescan 在 error 状态返回 500 + S.error；loading 状态返回 503 model_loading
+    monkeypatch.setattr(server.S, "phase", "error")
+    monkeypatch.setattr(server.S, "error", {"code": "startup_failed", "detail": "boom"})
+    assert call("POST", "/api/rescan") == (500, {"detail": {"code": "startup_failed", "detail": "boom"}})
+
+    monkeypatch.setattr(server.S, "phase", "loading")
+    assert call("POST", "/api/rescan") == (503, {"detail": {"code": "model_loading"}})
+
+    # 2) rescan() 拿到锁后在启动后台线程前就设好 S.task = {"stage": "scan"}
+    observed_before_thread = {}
+    lock = threading.Lock()
+    monkeypatch.setattr(server.S, "scan_lock", lock)
+    monkeypatch.setattr(server.S, "scan_state_lock", threading.Lock())
+    monkeypatch.setattr(server.S, "cancel_scan", threading.Event())
+    monkeypatch.setattr(server.S, "rescan_again", False)
+    monkeypatch.setattr(server.S, "task", None)
+
+    def fake_start_thread():
+        observed_before_thread["task"] = server.S.task
+        observed_before_thread["locked"] = server.S.scan_lock.locked()
+        server.scan_finished()
+
+    monkeypatch.setattr(server, "_start_rescan_thread", fake_start_thread)
+    assert server.rescan() == "started"
+    assert observed_before_thread == {"task": {"stage": "scan"}, "locked": True}
+    assert server.S.task is None and not lock.locked()
+
+    # 3) boot() 在 scan/hash_missing 结束后、loader.join() 返回前清空 S.task
+    allow_load = threading.Event()
+    load_started = threading.Event()
+    hash_done = threading.Event()
+    seen_task = {}
+    monkeypatch.setattr(server.S, "phase", "starting")
+    monkeypatch.setattr(server.S, "stage", "reading_index")
+    monkeypatch.setattr(server.S, "error", None)
+    monkeypatch.setattr(server.S, "task", None)
+    monkeypatch.setattr(server.S, "model", None)
+    monkeypatch.setattr(server.S, "bg", None)
+    monkeypatch.setattr(server.S, "snap", None)
+    monkeypatch.setattr(server, "model_cached", lambda _m: True)
+
+    real_hash_missing = server.hash_missing
+
+    def spy_hash_missing(con):
+        seen_task["after_scan"] = server.S.task
+        real_hash_missing(con)
+        hash_done.set()
+
+    def slow_load(_model_id):
+        load_started.set()
+        allow_load.wait(timeout=5)
+        return StubModel()
+
+    monkeypatch.setattr(server, "hash_missing", spy_hash_missing)
+    monkeypatch.setattr(server, "load_model", slow_load)
+    t = threading.Thread(target=server.boot, daemon=True)
+    t.start()
+    assert load_started.wait(timeout=5)
+    assert hash_done.wait(timeout=5)
+    # 等待 boot 在 loader.join() 之前清掉 S.task（此时 load_model 仍阻塞在 allow_load.wait）
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and server.S.task is not None:
+        time.sleep(0.01)
+    assert seen_task["after_scan"] == {"stage": "scan"}
+    assert server.S.phase == "loading" and server.S.task is None
+    allow_load.set()
+    t.join(timeout=5)
+    assert not t.is_alive() and server.S.phase == "ready" and server.S.task is None
+
+
+def test_rescan_cancel_handoff_is_atomic(ready, monkeypatch):
+    """扫描结束交接与并发 rescan(cancel_current=True) 原子化：取消信号绝不会误杀新扫描且漏掉重扫。"""
+    lock = threading.Lock()
+    state_lock = threading.Lock()
+    cancel_ev = threading.Event()
+    monkeypatch.setattr(ready.S, "scan_lock", lock)
+    monkeypatch.setattr(ready.S, "scan_state_lock", state_lock)
+    monkeypatch.setattr(ready.S, "cancel_scan", cancel_ev)
+    monkeypatch.setattr(ready.S, "rescan_again", False)
+    monkeypatch.setattr(ready.S, "task", None)
+
+    # 1) 单次交接断言：scan_finished 保持 scan_lock 锁定并清掉 cancel_scan/rescan_again 后再启动新线程
+    lock.acquire()
+    assert ready.rescan(cancel_current=True) == "queued"
+    assert ready.S.rescan_again and cancel_ev.is_set()
+
+    handoff = {}
+
+    def capture_handoff():
+        handoff["locked"] = ready.S.scan_lock.locked()
+        handoff["rescan_again"] = ready.S.rescan_again
+        handoff["cancel_set"] = ready.S.cancel_scan.is_set()
+        handoff["task"] = ready.S.task
+        ready.scan_finished()
+
+    monkeypatch.setattr(ready, "_start_rescan_thread", capture_handoff)
+    ready.scan_finished()
+    assert handoff == {"locked": True, "rescan_again": False, "cancel_set": False, "task": {"stage": "scan"}}
+    assert not lock.locked() and not ready.S.rescan_again and ready.S.task is None
+
+    # 2) 高频并发交接压测：取消与 scan_finished 并发竞争，最终必有一轮未被取消的完整扫描落地且锁归还
+    runs = []
+    runs_lock = threading.Lock()
+    active_threads = []
+
+    def simulated_thread():
+        def worker():
+            try:
+                time.sleep(0.001)
+                cancelled = ready.S.cancel_scan.is_set()
+                with runs_lock:
+                    runs.append(cancelled)
+            finally:
+                ready.scan_finished()
+
+        th = threading.Thread(target=worker, daemon=True)
+        with runs_lock:
+            active_threads.append(th)
+        th.start()
+
+    monkeypatch.setattr(ready, "_start_rescan_thread", simulated_thread)
+
+    def caller():
+        for _ in range(25):
+            ready.rescan(cancel_current=True)
+            time.sleep(0.0005)
+
+    callers = [threading.Thread(target=caller) for _ in range(4)]
+    for c in callers:
+        c.start()
+    for c in callers:
+        c.join(timeout=10)
+
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and (lock.locked() or ready.S.rescan_again):
+        time.sleep(0.005)
+    for th in list(active_threads):
+        th.join(timeout=5)
+
+    assert len(runs) >= 1
+    assert runs[-1] is False  # 最后一轮扫描一定未被误取消
+    assert not lock.locked() and not ready.S.rescan_again and ready.S.task is None
+
+
+def test_group_and_similar_endpoints(ready, monkeypatch):
+    """/api/group/{pid} 返回同组按时间排序成员；/api/similar/{pid} 排除同组、按相似度排序、支持筛选与标 same。"""
+    from backend.indexer import timestamp
+
+    h = 0x0F0F_3C3C_5A5A_6969
+    meta = {
+        1: {"path": "/p/1.jpg", "name": "1.jpg", "bytes": 100, "width": 10, "height": 10,
+            "taken_at": "2025-05-01 10:00:00", "kind": "photo"},
+        2: {"path": "/p/2.jpg", "name": "2.jpg", "bytes": 100, "width": 10, "height": 10,
+            "taken_at": "2025-05-01 10:00:05", "kind": "photo"},
+        3: {"path": "/p/3.jpg", "name": "3.jpg", "bytes": 100, "width": 10, "height": 10,
+            "taken_at": "2025-05-02 10:00:00", "kind": "photo"},
+        4: {"path": "/p/Screenshot_4.png", "name": "Screenshot_4.png", "bytes": 100, "width": 10, "height": 10,
+            "taken_at": "2024-05-01 10:00:00", "kind": "screenshot"},
+    }
+    snap = ready.Snapshot(
+        ids=[1, 2, 3, 4], meta=meta, pos={1: 0, 2: 1, 3: 2, 4: 3},
+        group_of={1: 1, 2: 1, 3: 3, 4: 4}, members={1: [1, 2], 3: [3], 4: [4]},
+        hashes=np.array([h, h, h ^ 1, h], dtype=np.uint64),
+        hashed=np.array([True, True, True, True]),
+    )
+    snap.mat = torch.tensor([[1.0, 0.0], [0.99, 0.14], [0.9, 0.435], [0.6, 0.8]], dtype=torch.float32)
+    snap.is_shot = torch.tensor([False, False, False, True])
+    snap.times = torch.tensor([timestamp(meta[i]["taken_at"]) for i in (1, 2, 3, 4)], dtype=torch.float64)
+    monkeypatch.setattr(ready.S, "snap", snap)
+
+    # /api/group/{pid}
+    status, grp = call("GET", "/api/group/2")
+    assert status == 200 and [r["id"] for r in grp["results"]] == [1, 2] and grp["results"][0]["count"] == 2
+    assert call("GET", "/api/group/999") == (404, {"detail": {"code": "photo_not_found"}})
+
+    # /api/similar/{pid}：排除同组 [1, 2]，3 排第一且因 dHash 只差 1 位标 same=True，4 排第二
+    status, sim = call("GET", "/api/similar/1")
+    assert status == 200
+    assert [(r["id"], r.get("same", False)) for r in sim["results"]] == [(3, True), (4, False)]
+
+    # kind 筛选与时间筛选
+    status, shots = call("GET", "/api/similar/1", params={"kind": "screenshot"})
+    assert status == 200 and [r["id"] for r in shots["results"]] == [4]
+
+    start_2025 = timestamp("2025-01-01 00:00:00")
+    status, y2025 = call("GET", "/api/similar/1", params={"start": start_2025})
+    assert status == 200 and [r["id"] for r in y2025["results"]] == [3]
+
+    assert call("GET", "/api/similar/999") == (404, {"detail": {"code": "photo_not_found"}})
+
+
+def test_thumb_and_photo_etag_304_and_no_cache(library, ready, tmp_path, monkeypatch):
+    """/thumb/{pid} 与 /photo/{pid} 返回 Cache-Control: no-cache 与 ETag，支持 304 并在文件改动后立即刷新。"""
+    _, cfg = library
+    monkeypatch.setattr(ready, "CFG", cfg)
+    thumbs = tmp_path / "index" / "thumbs"
+    thumbs.mkdir(parents=True, exist_ok=True)
+    t1 = make_photo(thumbs / "1.jpg", color=(50, 100, 150), size=(48, 36))
+
+    # 1) /thumb/{pid}：200 → If-None-Match 304（含弱 ETag / 多值）→ 修改文件后回 200 新 ETag
+    r1 = call_raw("GET", "/thumb/1")
+    assert r1.status_code == 200 and r1.headers["cache-control"] == "no-cache"
+    etag1 = r1.headers["etag"]
+    assert etag1.startswith('"') and etag1.endswith('"')
+    assert r1.content == t1.read_bytes()
+
+    r304 = call_raw("GET", "/thumb/1", headers={"If-None-Match": etag1})
+    assert r304.status_code == 304 and r304.content == b"" and r304.headers["etag"] == etag1
+    assert r304.headers["cache-control"] == "no-cache"
+
+    assert call_raw("GET", "/thumb/1", headers={"If-None-Match": f"W/{etag1}"}).status_code == 304
+    assert call_raw("GET", "/thumb/1", headers={"If-None-Match": f'"other", {etag1}'}).status_code == 304
+
+    make_photo(t1, color=(220, 30, 30), size=(64, 48))
+    os.utime(t1, ns=(1_700_000_005_000_000_000, 1_700_000_005_000_000_000))
+    r_fresh = call_raw("GET", "/thumb/1", headers={"If-None-Match": etag1})
+    assert r_fresh.status_code == 200 and r_fresh.headers["etag"] != etag1 and r_fresh.content == t1.read_bytes()
+    assert call_raw("GET", "/thumb/999").status_code == 404
+
+    # 2) /photo/{pid}：直出快路径与转码路径均带 no-cache + ETag，304 短路不解码，原地修改后立即刷新
+    src = make_photo(tmp_path / "orig.jpg", color=(80, 160, 200), size=(64, 48), orientation=1)
+    monkeypatch.setattr(ready.S, "snap", ready.Snapshot(ids=[1], meta={1: {"path": str(src)}}))
+
+    p1 = call_raw("GET", "/photo/1")
+    assert p1.status_code == 200 and p1.headers["cache-control"] == "no-cache"
+    p_etag = p1.headers["etag"]
+    assert p1.content == src.read_bytes()
+
+    # 命中 304 时不应调用 Image.open
+    real_open = Image.open
+    monkeypatch.setattr(Image, "open", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not decode")))
+    p304 = call_raw("GET", "/photo/1", headers={"If-None-Match": p_etag})
+    assert p304.status_code == 304 and p304.content == b"" and p304.headers["etag"] == p_etag
+    monkeypatch.setattr(Image, "open", real_open)
+
+    # 不同 fmt/max_side 的 ETag 互不冲突
+    p_png = call_raw("GET", "/photo/1", params={"fmt": "png"}, headers={"If-None-Match": p_etag})
+    assert p_png.status_code == 200 and p_png.headers["cache-control"] == "no-cache"
+    assert p_png.headers["etag"] != p_etag
+    assert call_raw("GET", "/photo/1", params={"fmt": "png"},
+                    headers={"If-None-Match": p_png.headers["etag"]}).status_code == 304
+
+    # 原图原地修改后旧 ETag 失效返回新内容
+    make_photo(src, color=(10, 20, 240), size=(96, 72), orientation=1)
+    os.utime(src, ns=(1_700_000_009_000_000_000, 1_700_000_009_000_000_000))
+    p_fresh = call_raw("GET", "/photo/1", headers={"If-None-Match": p_etag})
+    assert p_fresh.status_code == 200 and p_fresh.headers["etag"] != p_etag and p_fresh.content == src.read_bytes()
+
+
+def test_export_dedup_numbered_copies_and_max_length(library, ready, tmp_path, monkeypatch):
+    """同名异内容（含同大小异内容）产生 _1/_2 后，重复导出相同批次应比对已有序号文件并跳过；ids 超 5000 拒收。"""
+    photos, cfg = library
+    sub_a, sub_b, sub_c = photos / "a", photos / "b", photos / "c"
+    for d in (sub_a, sub_b, sub_c):
+        d.mkdir()
+    # a 与 b 字节长度相同但内容不同；c 长度也不同
+    p1 = sub_a / "dup.jpg"
+    p2 = sub_b / "dup.jpg"
+    p3 = sub_c / "dup.jpg"
+    p1.write_bytes(b"AAAA" * 64)
+    p2.write_bytes(b"BBBB" * 64)
+    p3.write_bytes(b"CCCC" * 96)
+    dest = tmp_path / "out"
+    dest.mkdir()
+
+    meta = {1: {"path": str(p1), "name": "dup.jpg"}, 2: {"path": str(p2), "name": "dup.jpg"},
+            3: {"path": str(p3), "name": "dup.jpg"}}
+    snap = ready.Snapshot(ids=[1, 2, 3], meta=meta, pos={1: 0, 2: 1, 3: 2},
+                          group_of={1: 1, 2: 2, 3: 3}, members={1: [1], 2: [2], 3: [3]})
+    monkeypatch.setattr(ready, "CFG", cfg)
+    monkeypatch.setattr(ready.S, "snap", snap)
+
+    # 首次导出：3 张同名不同内容分别落盘为 dup.jpg / dup_1.jpg / dup_2.jpg
+    st, r1 = call("POST", "/api/export", json={"ids": [1, 2, 3], "dest": str(dest)})
+    assert st == 200 and r1["copied"] == 3 and r1["skipped"] == 0
+    assert (dest / "dup.jpg").read_bytes() == p1.read_bytes()
+    assert (dest / "dup_1.jpg").read_bytes() == p2.read_bytes()
+    assert (dest / "dup_2.jpg").read_bytes() == p3.read_bytes()
+
+    # 重复导出同一批次（任意顺序）：分别命中 dup.jpg / dup_1.jpg / dup_2.jpg，全部跳过且不产生 dup_3.jpg
+    st, r2 = call("POST", "/api/export", json={"ids": [3, 2, 1], "dest": str(dest)})
+    assert st == 200 and r2["copied"] == 0 and r2["skipped"] == 3 and r2["failed"] == []
+    assert not (dest / "dup_3.jpg").exists()
+
+    # ids 超过 max_length=5000 被拒绝（422）
+    res_over = call_raw("POST", "/api/export", json={"ids": list(range(5001)), "dest": str(dest)})
+    assert res_over.status_code == 422

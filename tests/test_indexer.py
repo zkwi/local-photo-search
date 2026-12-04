@@ -15,11 +15,13 @@ from backend.indexer import (
     exif_time,
     hash_pending,
     is_under,
+    load_index,
     needs_regroup,
     open_image,
     photo_kind,
     prepare,
     sync_files,
+    timestamp,
 )
 
 
@@ -321,3 +323,44 @@ def test_hash_pending_respects_cancel(library):
         assert con.execute("SELECT dhash FROM photos WHERE id=?", (aid,)).fetchone()[0] is None
     finally:
         con.close()
+
+
+def test_timestamp_fromisoformat_valid_and_invalid():
+    from datetime import datetime
+
+    expected = datetime(2024, 5, 1, 10, 20, 30).timestamp()
+    assert timestamp("2024-05-01 10:20:30") == expected
+    assert timestamp(None) is None
+    assert timestamp("") is None
+    assert timestamp("not-a-date") is None
+    assert timestamp("0000-00-00 00:00:00") is None
+    assert timestamp(12345) is None
+
+
+def test_load_index_returns_writable_matrix_and_basename_meta(tmp_path):
+    con = open_db(tmp_path)
+    try:
+        v1 = np.array([0.5, -0.5, 0.25, 0.75], dtype=np.float16)
+        v2 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float16)
+        con.execute(
+            "INSERT INTO photos(id, path, size, mtime_ns, width, height, taken_at, embedding, group_id, dhash) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (1, r"D:\Album\2025\IMG_001.jpg", 1234, 10, 800, 600, "2025-05-01 10:00:00", v1.tobytes(), None, 42),
+        )
+        con.execute(
+            "INSERT INTO photos(id, path, size, mtime_ns, width, height, taken_at, embedding, group_id, dhash) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (2, "/shots/Screenshot_2025.png", 567, 20, 400, 800, "bad-year", v2.tobytes(), 1, None),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    ids, mat, meta, groups, hashes = load_index(tmp_path)
+    assert ids == [1, 2]
+    assert mat.dtype == np.float16 and mat.shape == (2, 4) and mat.flags.writeable
+    assert np.array_equal(mat[0], v1) and np.array_equal(mat[1], v2)
+    assert meta[1]["name"] == "IMG_001.jpg" and meta[1]["kind"] == "photo"
+    assert meta[2]["name"] == "Screenshot_2025.png" and meta[2]["kind"] == "screenshot"
+    assert groups == [1, 1]
+    assert hashes == [42, None]

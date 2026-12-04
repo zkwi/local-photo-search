@@ -3,6 +3,13 @@
 做法：用一组和具体查询无关的通用描述，算出每张图的平均相似度作为“基线分”，排序时减掉。
 在 2000 张手机照片上实测：画面类查询前 20 名里的截图从 26% 降到 8%，搜“聊天截图”等仍以截图为主。
 """
+import base64
+import hashlib
+import json
+import logging
+
+log = logging.getLogger("calibration")
+BG_CACHE_META_KEY = "bg_bias"
 
 BACKGROUND_QUERIES = [
     "一个人站在路边", "城市街道", "公园里的树", "室内的房间", "桌子上的东西", "天空和云", "一辆汽车", "小孩", "老人",
@@ -16,15 +23,56 @@ BACKGROUND_QUERIES = [
 ]
 
 
-def background_embeddings(model):
-    """通用描述的文本向量；索引更新时复用，不必每次重新编码。"""
-    return model.encode(BACKGROUND_QUERIES, prompt_name="SearchQuery", normalize_embeddings=True,
-                        convert_to_tensor=True, show_progress_bar=False)
+def _bg_cache_key(model_id):
+    digest = hashlib.sha256("\0".join(BACKGROUND_QUERIES).encode("utf-8")).hexdigest()[:16]
+    return f"{model_id}|v1|{digest}"
+
+
+def background_embeddings(model, con=None, model_id=None):
+    """通用描述的文本向量（或均值偏置向量）；传入数据库连接与模型名时按模型与词表哈希缓存于 meta 表。"""
+    if con is None or not model_id:
+        return model.encode(BACKGROUND_QUERIES, prompt_name="SearchQuery", normalize_embeddings=True,
+                            convert_to_tensor=True, show_progress_bar=False)
+
+    import numpy as np
+    import torch
+
+    cache_key = _bg_cache_key(model_id)
+    dev = getattr(model, "device", "cpu")
+    try:
+        row = con.execute("SELECT value FROM meta WHERE key=?", (BG_CACHE_META_KEY,)).fetchone()
+        if row and row[0]:
+            payload = json.loads(row[0])
+            if payload.get("key") == cache_key and isinstance(payload.get("vec"), str):
+                arr = np.frombuffer(base64.b64decode(payload["vec"]), dtype="<f4")
+                if arr.size > 0 and arr.size == payload.get("dim") and np.isfinite(arr).all():
+                    return torch.from_numpy(arr.copy()).unsqueeze(0).to(dev)
+    except Exception as e:
+        log.debug("读取通用去偏缓存失败，将重新编码：%s", e)
+
+    raw = model.encode(BACKGROUND_QUERIES, prompt_name="SearchQuery", normalize_embeddings=True,
+                       convert_to_tensor=True, show_progress_bar=False)
+    tensor = raw if isinstance(raw, torch.Tensor) else torch.as_tensor(raw)
+    mean_vec = tensor.float().mean(0, keepdim=True)
+    arr = mean_vec.squeeze(0).detach().cpu().numpy().astype("<f4", copy=False)
+    if arr.size > 0 and np.isfinite(arr).all():
+        payload = json.dumps({
+            "key": cache_key,
+            "dim": int(arr.size),
+            "vec": base64.b64encode(arr.tobytes()).decode("ascii"),
+        })
+        try:
+            con.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (BG_CACHE_META_KEY, payload))
+            con.commit()
+        except Exception as e:
+            log.debug("写入通用去偏缓存失败：%s", e)
+    return mean_vec.to(dev)
 
 
 def text_bias(bg, mat):
     """每张图对通用文本的平均相似度（长度 N 的 float32 张量，与 mat 同设备）。"""
-    return (mat @ bg.float().mean(0).to(mat.device, mat.dtype)).float()
+    vec = bg.float() if bg.ndim == 1 else bg.float().mean(0)
+    return (mat @ vec.to(mat.device, mat.dtype)).float()
 
 
 # 画面类查询里，截图还会靠字面“蹭”上来（搜“海边”时，文字里带“海”字的截图也会排进前面）。

@@ -115,10 +115,14 @@ SCREENSHOT_NAMES = (
 )
 
 
+def _kind_from_name(name):
+    low = name.lower()
+    return "screenshot" if any(s in low for s in SCREENSHOT_NAMES) else "photo"
+
+
 def photo_kind(path):
     """按文件名区分截图和照片。"""
-    name = Path(path).name.lower()
-    return "screenshot" if any(s in name for s in SCREENSHOT_NAMES) else "photo"
+    return _kind_from_name(os.path.basename(path))
 
 
 def exif_time(exif):
@@ -376,8 +380,10 @@ def needs_regroup(con):
 
 
 def timestamp(taken_at):
+    if not taken_at:
+        return None
     try:
-        return datetime.strptime(taken_at, "%Y-%m-%d %H:%M:%S").timestamp()
+        return datetime.fromisoformat(taken_at).timestamp()
     except (TypeError, ValueError, OSError, OverflowError):
         return None
 
@@ -404,13 +410,24 @@ def update_index(model, cfg, progress=None):
 def load_index(index_dir):
     """读出全部向量，返回 (id 列表, 向量矩阵, 每张照片的元信息, 每张所属组的 id, 每张的 dHash（没算过为 None）)。"""
     con = open_db(index_dir)
-    rows = con.execute("SELECT id, path, size, width, height, taken_at, embedding, group_id, dhash FROM photos "
-                       "WHERE embedding IS NOT NULL ORDER BY id").fetchall()
-    con.close()
+    try:
+        rows = con.execute("SELECT id, path, size, width, height, taken_at, embedding, group_id, dhash FROM photos "
+                           "WHERE embedding IS NOT NULL ORDER BY id").fetchall()
+    finally:
+        con.close()
     ids = [r[0] for r in rows]
-    mat = np.frombuffer(b"".join(r[6] for r in rows), dtype=np.float16).reshape(len(rows), -1) if rows else None
-    meta = {r[0]: {"path": r[1], "name": Path(r[1]).name, "bytes": r[2], "width": r[3], "height": r[4],
-                   "taken_at": r[5], "kind": photo_kind(r[1])} for r in rows}
+    if rows:
+        dim = len(rows[0][6]) // 2  # float16 每维 2 字节
+        mat = np.empty((len(rows), dim), dtype=np.float16)
+        for idx, r in enumerate(rows):
+            mat[idx] = np.frombuffer(r[6], dtype=np.float16)
+    else:
+        mat = None
+    meta = {}
+    for r in rows:
+        name = os.path.basename(r[1])
+        meta[r[0]] = {"path": r[1], "name": name, "bytes": r[2], "width": r[3], "height": r[4],
+                      "taken_at": r[5], "kind": _kind_from_name(name)}
     groups = [r[7] or r[0] for r in rows]  # 还没分组的照片自成一组
     return ids, mat, meta, groups, [r[8] for r in rows]
 

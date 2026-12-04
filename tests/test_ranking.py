@@ -1,7 +1,13 @@
 """排序相关的纯计算：连拍分组、截图减分、每组只取一张的翻页、时间与范围筛选。不需要模型。"""
 import torch
 
-from backend.calibration import SCREENSHOT_PENALTY, penalize_screenshots, text_bias
+from backend.calibration import (
+    BG_CACHE_META_KEY,
+    SCREENSHOT_PENALTY,
+    background_embeddings,
+    penalize_screenshots,
+    text_bias,
+)
 from backend.common import open_db
 from backend.grouping import find_groups, regroup
 
@@ -146,3 +152,60 @@ def test_page_by_score_handles_nan_and_inf():
 
     empty, more = page_by_score(snap, torch.tensor([float("nan"), float("nan"), float("nan")]), 0, 10, "all")
     assert empty == [] and not more
+
+
+def test_background_embeddings_db_cache_hit_and_invalidation(tmp_path, monkeypatch):
+    """background_embeddings 按模型名与词表哈希缓存到 meta 表；命中跳过编码，变更或损坏时自动失效重算。"""
+    from backend import calibration
+
+    class CountingTextModel:
+        device = torch.device("cpu")
+
+        def __init__(self, scale=1.0):
+            self.scale = scale
+            self.calls = 0
+
+        def encode(self, items, **kw):
+            self.calls += 1
+            gen = torch.Generator().manual_seed(11)
+            vecs = torch.randn((len(items), 16), generator=gen) * self.scale
+            return vecs / vecs.norm(dim=1, keepdim=True)
+
+    con = open_db(tmp_path)
+    try:
+        model = CountingTextModel()
+        # 既有单参数签名保持兼容，返回全量 (N, D) 向量
+        raw_bg = background_embeddings(model)
+        assert raw_bg.shape == (len(calibration.BACKGROUND_QUERIES), 16) and model.calls == 1
+
+        # 首次带 DB 缓存：未命中，编码 1 次并落盘；text_bias 与全量矩阵数学等价
+        cached1 = background_embeddings(model, con=con, model_id="model/a")
+        assert model.calls == 2
+        mat = unit([1] + [0] * 15, [0, 1] + [0] * 14)
+        assert torch.allclose(text_bias(cached1, mat), text_bias(raw_bg, mat), atol=1e-6)
+        assert torch.allclose(text_bias(cached1.squeeze(0), mat), text_bias(raw_bg, mat), atol=1e-6)
+
+        # 再次启动同模型：直接命中缓存，不调用 model.encode
+        cached2 = background_embeddings(model, con=con, model_id="model/a")
+        assert model.calls == 2
+        assert torch.allclose(cached2, cached1, atol=1e-6)
+
+        # 更换模型名：缓存失效并重新编码
+        background_embeddings(model, con=con, model_id="model/b")
+        assert model.calls == 3
+
+        # 词表内容变更：缓存失效并重新编码
+        monkeypatch.setattr(calibration, "BACKGROUND_QUERIES", calibration.BACKGROUND_QUERIES[:10])
+        background_embeddings(model, con=con, model_id="model/b")
+        assert model.calls == 4
+
+        # meta 表中缓存损坏时安全回退重编并覆盖修复
+        con.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (BG_CACHE_META_KEY, "{broken json"))
+        con.commit()
+        repaired = background_embeddings(model, con=con, model_id="model/b")
+        assert model.calls == 5 and repaired.shape == (1, 16)
+        # 修复后再次读取应命中缓存
+        background_embeddings(model, con=con, model_id="model/b")
+        assert model.calls == 5
+    finally:
+        con.close()

@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import sqlite3
+import tempfile
 import time
 from pathlib import Path
 
@@ -75,10 +76,33 @@ def load_config():
 
 
 def save_photo_dirs(dirs):
-    """把照片文件夹列表写回 config.json，保留其他配置项。"""
+    """把照片文件夹列表原子写回 config.json，保留其他配置项，避免中途崩溃损坏配置文件。"""
     cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig")) if CONFIG_PATH.exists() else {}
     cfg["photo_dirs"] = dirs
-    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=CONFIG_PATH.parent,
+            prefix=f".{CONFIG_PATH.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, CONFIG_PATH)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def open_db(index_dir):
@@ -135,6 +159,33 @@ def pick_device(torch):
         return "cpu"
 
 
+def _download_error_types():
+    """只在网络/下载/缓存缺失类异常时归类为 ModelDownloadError，避免把 CUDA OOM 等运行时错误误报成下载失败。"""
+    types = [OSError]
+    try:
+        import httpx
+
+        types.append(httpx.HTTPError)
+    except ImportError:
+        pass
+    try:
+        from huggingface_hub import errors as hf_errors
+
+        for name in ("HfHubHTTPError", "EntryNotFoundError", "XetDownloadError", "OfflineModeIsEnabled"):
+            cls = getattr(hf_errors, name, None)
+            if isinstance(cls, type) and issubclass(cls, BaseException):
+                types.append(cls)
+    except ImportError:
+        pass
+    try:
+        import requests
+
+        types.append(requests.exceptions.RequestException)
+    except ImportError:
+        pass
+    return tuple(types)
+
+
 def load_model(model_id):
     """只加载文本和视觉编码器（省掉 300M 的音频编码器）；有能用的 GPU 用 bf16，否则 CPU fp32。"""
     t0 = time.perf_counter()
@@ -156,7 +207,7 @@ def load_model(model_id):
         pass
     try:
         return SentenceTransformer(model_id, **kwargs)  # 本机还没缓存时联网下载一次（约 1.5 GB）
-    except Exception as e:
+    except _download_error_types() as e:
         first_line = (str(e).splitlines() or [""])[0]
         raise ModelDownloadError(f"{type(e).__name__}: {first_line}") from e
 

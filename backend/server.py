@@ -13,12 +13,14 @@ import io
 import logging
 import os
 import socket
+import stat
 import sys
 import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from functools import lru_cache
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import numpy as np
@@ -99,6 +101,7 @@ class State:
     snap: Snapshot | None = None
     lock = threading.Lock()  # 模型编码串行执行
     scan_lock = threading.Lock()  # 同一时间只跑一次扫描/编码
+    scan_state_lock = threading.Lock()  # 原子保护 rescan_again / cancel_scan 与扫描锁交接
     dup_lock = threading.Lock()  # 同一份快照的重复照片组只算一次
     cancel_scan = threading.Event()  # 目录变更需要尽快重扫时，中止当前 hash/embed 任务
     rescan_again = False  # 扫描进行中又改了文件夹：结束后再扫一次
@@ -131,14 +134,11 @@ def watch_download(model_id):
         time.sleep(1)
 
 
-def build_snapshot(with_vectors):
-    ids, mat, meta, groups, hashes = load_index(CFG["index_dir"])
+def _group_views(ids, meta, recent, group_of):
     taken = lambda i: meta[i]["taken_at"] or ""  # noqa: E731
-    group_of = dict(zip(ids, groups, strict=True))
     members = {}
     for pid in sorted(ids, key=taken):
         members.setdefault(group_of[pid], []).append(pid)
-    recent = sorted(ids, key=taken, reverse=True)
     folded, counts = {}, {}
     for kind in ("all", "photo", "screenshot"):
         allowed = [i for i in recent if kind == "all" or meta[i]["kind"] == kind]
@@ -148,11 +148,35 @@ def build_snapshot(with_vectors):
                 seen.add(group_of[i])
                 folded[kind].append(i)
         counts[kind] = len(allowed)
+    return members, folded, counts
+
+
+def _snapshot_with_groups(snap, con):
+    """仅刷新分组字段（members / folded / group_of）并清空 dups，复用已有向量、偏置与时间戳。"""
+    rows = dict(con.execute("SELECT id, group_id FROM photos WHERE embedding IS NOT NULL").fetchall())
+    group_of = {pid: (rows.get(pid) or pid) for pid in snap.ids}
+    members, folded, counts = _group_views(snap.ids, snap.meta, snap.recent, group_of)
+    return Snapshot(
+        ids=snap.ids, meta=snap.meta, pos=snap.pos, group_of=group_of, members=members, recent=snap.recent,
+        folded=folded, counts=counts, time_of=snap.time_of, years=snap.years, hashes=snap.hashes,
+        hashed=snap.hashed, mat=snap.mat, bias=snap.bias, is_shot=snap.is_shot, times=snap.times, dups=None,
+    )
+
+
+def build_snapshot(with_vectors):
+    ids, mat, meta, groups, hashes = load_index(CFG["index_dir"])
+    taken = lambda i: meta[i]["taken_at"] or ""  # noqa: E731
+    group_of = dict(zip(ids, groups, strict=True))
+    recent = sorted(ids, key=taken, reverse=True)
+    members, folded, counts = _group_views(ids, meta, recent, group_of)
     time_of = {i: timestamp(meta[i]["taken_at"]) for i in ids}
     years = {}
     for i in ids:
-        if meta[i]["taken_at"]:
-            years[meta[i]["taken_at"][:4]] = years.get(meta[i]["taken_at"][:4], 0) + 1
+        taken_at = meta[i]["taken_at"]
+        if taken_at:
+            y = taken_at[:4]
+            if len(y) == 4 and y.isascii() and y.isdigit() and y != "0000":
+                years[y] = years.get(y, 0) + 1
     snap = Snapshot(ids=ids, meta=meta, pos={pid: i for i, pid in enumerate(ids)}, group_of=group_of,
                     members=members, recent=recent, folded=folded, counts=counts, time_of=time_of,
                     years=[[int(y), n] for y, n in sorted(years.items(), reverse=True)],
@@ -164,7 +188,8 @@ def build_snapshot(with_vectors):
         from .calibration import text_bias
 
         dev = S.model.device
-        snap.mat = torch.from_numpy(mat.copy()).to(dev, torch.float16 if dev.type == "cuda" else torch.float32)
+        src_mat = mat if mat.flags.writeable else mat.copy()
+        snap.mat = torch.from_numpy(src_mat).to(dev, torch.float16 if dev.type == "cuda" else torch.float32)
         snap.bias = text_bias(S.bg, snap.mat)
         snap.is_shot = torch.tensor([meta[i]["kind"] == "screenshot" for i in ids], device=dev)
         snap.times = torch.tensor([float("nan") if time_of[i] is None else time_of[i] for i in ids],
@@ -219,7 +244,7 @@ def index_new(con, sync):
                 S.snap = build_snapshot(with_vectors=True)
 
         stats = embed_pending(con, S.model, CFG, progress, lock=S.lock, cancel=S.cancel_scan)
-        if stats["embedded"] or not stats["cancelled"]:
+        if stats["embedded"] and last[0] < stats["embedded"] + stats["failed"]:
             S.snap = build_snapshot(with_vectors=True)
         log.info("新照片编码完成：%s", stats)
         if stats["cancelled"] or S.cancel_scan.is_set():
@@ -229,15 +254,21 @@ def index_new(con, sync):
 
         S.task = {"stage": "group"}
         snap = S.snap
-        n = regroup(con, snap.ids, snap.mat, [snap.time_of[i] for i in snap.ids])
-        S.snap = build_snapshot(with_vectors=True)
-        log.info("连拍/重复照片分组完成：%d 组", n)
+        if snap is None or snap.mat is None:
+            snap = build_snapshot(with_vectors=True)
+            S.snap = snap
+        if snap.ids and snap.mat is not None:
+            n = regroup(con, snap.ids, snap.mat, [snap.time_of[i] for i in snap.ids])
+            S.snap = _snapshot_with_groups(snap, con)
+            log.info("连拍/重复照片分组完成：%d 组", n)
     S.last_scan = time.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def boot():
     S.scan_lock.acquire()
-    S.cancel_scan.clear()
+    with S.scan_state_lock:
+        S.cancel_scan.clear()
+    con = None
     try:
         S.snap = build_snapshot(with_vectors=False)
         S.phase = "loading"
@@ -259,44 +290,31 @@ def boot():
         con = open_db(CFG["index_dir"])
         sync = scan(con)  # 扫描磁盘、补算 dHash 与加载模型同时进行
         hash_missing(con)
+        S.task = None
         loader.join()
         if "error" in loaded:
             raise loaded["error"]
         from .calibration import background_embeddings
 
         S.model = loaded["model"]
-        S.bg = background_embeddings(S.model)  # 顺带完成 GPU 预热
+        S.bg = background_embeddings(S.model, con=con, model_id=CFG["model"])  # 命中缓存可跳过重编 94 条通用文本
         S.snap = build_snapshot(with_vectors=True)
-        S.phase, S.stage = "ready", None
+        with S.scan_state_lock:
+            S.phase, S.stage = "ready", None
         log.info("就绪：%d 张照片", len(S.snap.ids))
         index_new(con, sync)
-        con.close()
     except Exception as e:
         log.exception("启动失败")
-        S.phase, S.error = "error", error_info(e, "startup_failed")
+        with S.scan_state_lock:
+            S.phase, S.error = "error", error_info(e, "startup_failed")
     finally:
+        if con is not None:
+            con.close()
         scan_finished()
 
 
-def scan_finished():
-    S.task = None
-    S.scan_lock.release()
-    if S.rescan_again and S.phase == "ready":
-        S.rescan_again = False
-        rescan()
-
-
-def rescan(cancel_current=False):
-    """后台重新扫描一次。已有扫描在跑时记下来，等它结束后再扫；返回 "started" 或 "queued"。"""
-    if not S.scan_lock.acquire(blocking=False):
-        S.rescan_again = True
-        if cancel_current:
-            S.cancel_scan.set()
-        if not S.scan_lock.acquire(blocking=False):
-            return "queued"
-        S.rescan_again = False
-    S.cancel_scan.clear()
-
+def _start_rescan_thread():
+    """调用方必须已持有 S.scan_lock；启动后台扫描线程。"""
     def run():
         con = None
         try:
@@ -312,7 +330,43 @@ def rescan(cancel_current=False):
                 con.close()
             scan_finished()
 
-    threading.Thread(target=run, daemon=True).start()
+    try:
+        threading.Thread(target=run, daemon=True).start()
+    except Exception:
+        with S.scan_state_lock:
+            S.task = None
+            S.scan_lock.release()
+        raise
+
+
+def scan_finished():
+    restart = False
+    with S.scan_state_lock:
+        if S.rescan_again and S.phase == "ready":
+            # 在状态锁内直接交接 S.scan_lock 给新一轮扫描，防止释放后的竞态窗口被旧 cancel 误杀且漏扫
+            S.rescan_again = False
+            S.cancel_scan.clear()
+            S.task = {"stage": "scan"}
+            restart = True
+        else:
+            S.task = None
+            S.scan_lock.release()
+    if restart:
+        _start_rescan_thread()
+
+
+def rescan(cancel_current=False):
+    """后台重新扫描一次。已有扫描在跑时记下来，等它结束后再扫；返回 "started" 或 "queued"。"""
+    with S.scan_state_lock:
+        if not S.scan_lock.acquire(blocking=False):
+            S.rescan_again = True
+            if cancel_current:
+                S.cancel_scan.set()
+            return "queued"
+        S.rescan_again = False
+        S.cancel_scan.clear()
+        S.task = {"stage": "scan"}
+    _start_rescan_thread()
     return "started"
 
 
@@ -666,12 +720,15 @@ def update_library(body: LibraryUpdate):
     save_photo_dirs(dirs)
     CFG["photo_dirs"] = dirs
     log.info("照片文件夹改为：%s", dirs)
-    if S.phase != "ready":
-        # 启动流程（含模型加载）持有扫描锁，结束时会看到这个标记并重新扫描；这里不能直接扫，模型还没有
-        S.rescan_again = True
-        if changed:
-            S.cancel_scan.set()
-        return {"photo_dirs": dirs, "rescan": "after_load"}
+    with S.scan_state_lock:
+        if S.phase == "error":
+            raise HTTPException(500, S.error)
+        if S.phase != "ready":
+            # 启动流程（含模型加载）持有扫描锁，结束时会看到这个标记并重新扫描；这里不能直接扫，模型还没有
+            S.rescan_again = True
+            if changed:
+                S.cancel_scan.set()
+            return {"photo_dirs": dirs, "rescan": "after_load"}
     return {"photo_dirs": dirs, "rescan": rescan(cancel_current=changed)}
 
 
@@ -704,14 +761,28 @@ def missing(body: IdList):
 
 
 class ExportRequest(BaseModel):
-    ids: list[int]
+    ids: list[int] = Field(max_length=5000)
     dest: str
     include_groups: bool = False
 
 
+def _same_file_content(src, target, src_size):
+    """判断两个常规文件字节内容是否完全一致（先比大小，不等即跳过读盘）。"""
+    if not target.is_file() or target.stat().st_size != src_size:
+        return False
+    with open(src, "rb") as f1, open(target, "rb") as f2:
+        while True:
+            b1 = f1.read(65536)
+            b2 = f2.read(65536)
+            if b1 != b2:
+                return False
+            if not b1:
+                return True
+
+
 @app.post("/api/export")
 def export(body: ExportRequest):
-    """把选中的照片复制到指定文件夹（只读原图）。同名同大小的视为已导出过，跳过；同名不同内容的改名保存。"""
+    """把选中的照片复制到指定文件夹（只读原图）。同名（含序号后缀）且内容相同的视为已导出过，跳过；不同内容的改名保存。"""
     import shutil
 
     snap = get_snap(need_vectors=False)
@@ -734,14 +805,19 @@ def export(body: ExportRequest):
     for pid in picked:
         src = Path(snap.meta[pid]["path"])
         try:
+            src_size = src.stat().st_size
             target = dest / src.name
-            if target.exists() and target.stat().st_size == src.stat().st_size:
-                skipped += 1
-                continue
+            matched = False
             n = 1
-            while target.exists():  # 同名但内容不同：加序号另存
+            while target.exists():
+                if _same_file_content(src, target, src_size):
+                    matched = True
+                    break
                 target = dest / f"{src.stem}_{n}{src.suffix}"
                 n += 1
+            if matched:
+                skipped += 1
+                continue
             shutil.copy2(src, target)
             copied += 1
         except OSError as e:
@@ -753,26 +829,62 @@ def export(body: ExportRequest):
 
 @app.post("/api/rescan")
 def start_rescan():
+    if S.phase == "error":
+        raise HTTPException(500, S.error)
     if S.phase != "ready":
         raise HTTPException(503, {"code": "model_loading"})
     return {"rescan": rescan()}
 
 
+def _etag_matches(if_none_match, etag):
+    if not if_none_match:
+        return False
+    target = etag[2:] if etag.startswith("W/") else etag
+    for raw in if_none_match.split(","):
+        token = raw.strip()
+        if token == "*":
+            return True
+        if token.startswith("W/"):
+            token = token[2:]
+        if token == target:
+            return True
+    return False
+
+
 @app.get("/thumb/{pid}")
-def thumb(pid: int):
+def thumb(pid: int, request: Request):
     path = Path(CFG["index_dir"]) / "thumbs" / f"{pid}.jpg"
-    if not path.is_file():
-        raise HTTPException(404)
-    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "max-age=86400"})
+    try:
+        st = path.stat()
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("not a regular file")
+    except OSError:
+        raise HTTPException(404) from None
+    etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+    headers = {"Cache-Control": "no-cache", "ETag": etag}
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
+    return FileResponse(path, media_type="image/jpeg", stat_result=st, headers=headers)
 
 
 @app.get("/photo/{pid}")
-def photo(pid: int, max_side: int = Query(2048, ge=256, le=8192), fmt: str = Query("jpeg", pattern="^(jpeg|png)$")):
+def photo(pid: int, request: Request, max_side: int = Query(2048, ge=256, le=8192),
+          fmt: str = Query("jpeg", pattern="^(jpeg|png)$")):
     """预览或复制用：按方向转正并缩小后返回；原图只读不改。"""
     info = S.snap.meta.get(pid) if S.snap else None
     if not info:
         raise HTTPException(404, {"code": "photo_not_found"})
     path = info["path"]
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("not a regular file")
+    except OSError as e:
+        raise HTTPException(404, {"code": "original_unavailable"}) from e
+    etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}-{max_side}-{fmt}"'
+    headers = {"Cache-Control": "no-cache", "ETag": etag}
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
     passthrough = False
     try:
         with Image.open(path) as im:
@@ -792,13 +904,13 @@ def photo(pid: int, max_side: int = Query(2048, ge=256, le=8192), fmt: str = Que
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as e:
         raise HTTPException(404, {"code": "original_unavailable"}) from e
     if passthrough:
-        return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "max-age=3600"})
+        return FileResponse(path, media_type="image/jpeg", stat_result=st, headers=headers)
     buf = io.BytesIO()
     if fmt == "png":  # 剪贴板只接受 PNG
         im.save(buf, "PNG", compress_level=1)
     else:
         im.save(buf, "JPEG", quality=88)
-    return Response(buf.getvalue(), media_type=f"image/{fmt}", headers={"Cache-Control": "max-age=3600"})
+    return Response(buf.getvalue(), media_type=f"image/{fmt}", headers=headers)
 
 
 @app.get("/api/info/{pid}")
@@ -871,7 +983,11 @@ def main():
     ap.add_argument("--parent-pid", type=int, help="界面进程 PID；它退出后后端随之退出")
     args = ap.parse_args()
 
-    handlers = [logging.FileHandler(Path(CFG["index_dir"]) / "backend.log", encoding="utf-8")]
+    handlers = [
+        RotatingFileHandler(
+            Path(CFG["index_dir"]) / "backend.log", maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8",
+        ),
+    ]
     if sys.stderr is not None:
         handlers.append(logging.StreamHandler(sys.stderr))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s", handlers=handlers)
