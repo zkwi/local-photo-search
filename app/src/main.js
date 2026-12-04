@@ -695,14 +695,17 @@ function renderTimeMenu() {
     recent(30, "time.last_30_days"),
     recent(365, "time.last_12_months"),
   ];
-  const years = app.status?.years || [];
-  if (years.length) {
+  const yearItems = [];
+  for (const [year, count] of app.status?.years || []) {
+    const range = yearRange(year);
+    if (!range) continue;
+    const text = t("time.year", { y: year });
+    yearItems.push(menuItem(text, () => setTime(range), { current: label === text, count }));
+  }
+  if (yearItems.length) {
     nodes.push(Object.assign(document.createElement("div"), { className: "sep" }));
     nodes.push(Object.assign(document.createElement("div"), { className: "label", textContent: t("time.by_year") }));
-    for (const [year, count] of years) {
-      const text = t("time.year", { y: year });
-      nodes.push(menuItem(text, () => setTime(yearRange(year)), { current: label === text, count }));
-    }
+    nodes.push(...yearItems);
   }
   nodes.push(Object.assign(document.createElement("div"), { className: "label", textContent: t("time.hint") }));
   timeMenu.replaceChildren(...nodes);
@@ -894,7 +897,9 @@ let lastGroup = null;
 let tileEls = [];
 
 function monthOf(taken) {
-  return taken ? fmtMonth(Number(taken.slice(0, 4)), Number(taken.slice(5, 7))) : t("grid.unknown_date");
+  const m = typeof taken === "string" ? /^(\d{4})-(\d{2})/.exec(taken) : null;
+  const month = m ? Number(m[2]) : 0;
+  return m && month >= 1 && month <= 12 ? fmtMonth(Number(m[1]), month) : t("grid.unknown_date");
 }
 
 const percent = (score) => `${Math.round(score * 100)}%`;
@@ -1028,11 +1033,12 @@ function render(reset) {
       if (group !== lastGroup) {
         const h = document.createElement("h3");
         h.className = "group";
-        if (r.taken_at) { // 点月份只看这个月（之后搜索也只在这个月里找）
+        const m = typeof r.taken_at === "string" ? /^(\d{4})-(\d{2})/.exec(r.taken_at) : null;
+        if (m && monthRange(Number(m[1]), Number(m[2]))) { // 点月份只看这个月（之后搜索也只在这个月里找）
           const b = Object.assign(document.createElement("button"), {
             type: "button", className: "month-link", textContent: group, title: t("grid.month_title", { month: group }),
           });
-          b.dataset.month = r.taken_at.slice(0, 7);
+          b.dataset.month = `${m[1]}-${m[2]}`;
           h.append(b);
         } else {
           h.textContent = group;

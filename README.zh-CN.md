@@ -36,7 +36,7 @@
 - **找相似照片**、**按月浏览**：点月份只看这个月，任何一张照片都能打开“看当天的照片”；连拍和重复照片合并成一张显示，预览里可逐张查看。
 - **预览**：放大看原图（点击或 Ctrl+滚轮）、勾选照片（`X`）、幻灯片、全屏、复制图片（Ctrl+C）、在文件夹中显示。在任何地方右键照片都能找到这些操作。
 - **整理**：多选（Ctrl/Shift+点击、Ctrl+A）后复制路径、在资源管理器中显示，或导出到文件夹。
-- **图库**：在设置里添加文件夹，或直接把文件夹拖进窗口；可以是可能断开的 NAS 和移动硬盘；支持 JPG、PNG、WebP、BMP、HEIC；启动时自动发现新增、修改和删除的照片，第一次建索引时边处理边显示。
+- **图库**：在设置里添加文件夹，或直接把文件夹拖进窗口；可以是可能断开的 NAS 和移动硬盘；支持 JPG、PNG、WebP、BMP、HEIC、JPEG XL（`.jxl`）；启动时自动发现新增、修改和删除的照片，第一次建索引时边处理边显示。
 - **界面支持简体中文和英文**，跟随系统显示语言。
 
 照片文件夹只读，导出也是复制，不会修改或移动原图。快捷键在应用里按 `?` 查看。
@@ -80,7 +80,7 @@
 
 **会帮我删掉重复照片吗？** 不会。程序从不删除、移动或修改照片，“重复照片”只负责列出来：选中不需要的，点“在文件夹中显示”，再在资源管理器里删除（会进回收站）。“建议保留”只是按分辨率最高、其次文件最大挑的，删除前请逐组看一眼。
 
-**以图搜图支持哪些图片？** JPEG、PNG、WebP、BMP、GIF、HEIC，50 MB 以内。图片不需要在图库里，只用于这次搜索，不会保存。
+**以图搜图支持哪些图片？** JPEG、PNG、WebP、BMP、GIF、HEIC、JPEG XL（`.jxl`），50 MB 以内。图片不需要在图库里，只用于这次搜索，不会保存。
 
 **界面语言不对**：默认跟随 Windows 的显示语言。Windows 显示语言是英文时界面也是英文，在“图库设置 → 语言”里改成简体中文即可，会记住。
 
@@ -168,7 +168,7 @@ npm --prefix app test   # 界面文案、语法与时间解析的测试
 ## 致谢
 
 - [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2)：Google DeepMind，Apache 2.0
-- [uv](https://github.com/astral-sh/uv)、[sentence-transformers](https://www.sbert.net/)、[Tauri](https://tauri.app/)、[FastAPI](https://fastapi.tiangolo.com/)、[pillow-heif](https://github.com/bigcat88/pillow_heif)
+- [uv](https://github.com/astral-sh/uv)、[sentence-transformers](https://www.sbert.net/)、[Tauri](https://tauri.app/)、[FastAPI](https://fastapi.tiangolo.com/)、[pillow-heif](https://github.com/bigcat88/pillow_heif)、[pillow-jxl-plugin](https://github.com/Isotr0py/pillow-jpegxl-plugin)
 - 截图里的演示照片来自 [Unsplash](https://unsplash.com/)（经 [Lorem Picsum](https://picsum.photos/)），Unsplash 许可
 
 ## 许可证

@@ -6,6 +6,7 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ### Added
 
+- **JPEG XL (`.jxl`) support** (#1): index, preview, and search by image with `.jxl` files via `pillow-jxl-plugin`.
 - **Select in preview**: select or deselect the current photo directly in the preview bar or with `X` (disabled when stepping onto a non-cover burst member so the wrong photo is never toggled).
 - **Keyboard & accessibility support**: full keyboard navigation (`↑`/`↓`/`Home`/`End`) in the date menu, combobox/ARIA states on search suggestions, backdrop click to close Settings and Help dialogs (`?` also toggles Help), restored focus and keyboard positioning for context menus, visible focus rings on selected tiles, and WCAG AA contrast for dark-mode action and error colors.
 - **Subtle progress & status feedback**: a lightweight top progress bar when switching views or scanning duplicates (respecting reduced motion), a burst position badge in clean preview mode, a pulsing status dot reserved for active work (steady for warnings and errors), hover/focus-pausing toasts that avoid covering the error banner, `GB` size formatting, and localized last-scan time in Settings.
@@ -22,6 +23,7 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ### Fixed
 
+- **Windows invalid/pre-1970 timestamps & malformed image resilience** (#2): prevented `OSError: [Errno 22]` crashes during startup snapshot loading and original/thumbnail file responses when photos have missing/epoch-0, pre-1970, or out-of-range EXIF/`mtime` timestamps; skipped placeholder EXIF years and invalid/out-of-range dates in the date menu and month headings; handled `TypeError` and `RuntimeError` from malformed or corrupt images (including `.jxl`) when serving previews and photo info.
 - **Preview zoom, refresh & view state**: fixed small-image zoom floor, short-image centering, scrollbar drag interference, and high-res reload edge cases; stopped background auto-refresh from replacing the grid behind an open preview; fixed multi-select `Enter`, stale search/image-search responses, and empty date-filtered views (now showing a clear empty state with “Clear date filter” instead of the welcome card, and resetting date filters on Home).
 - **Invalid calendar dates**: rejected impossible dates such as `2025-02-30` or `4月31日` instead of silently rolling them into the next month, and constrained parsed years to 1990–2100.
 - **Folder scanning & image resilience**: isolated unreadable subfolders so one permission error no longer marks the entire root folder offline or drops its index; skipped OS and NAS system folders (`$RECYCLE.BIN`, `System Volume Information`, `@eaDir`, `#recycle`, `__MACOSX`, `.Trash*`, `.Spotlight-V100`, `.fseventsd`); preserved or light-composited transparent PNG/WebP images instead of turning alpha black; added fallbacks for multi-tag/zeroed EXIF dates, extreme `mtime` values, decompression bombs, NaN/Inf scores, and offline original metadata.

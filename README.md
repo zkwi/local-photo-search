@@ -38,7 +38,7 @@ Windows may show “Windows protected your PC” because the app isn't code-sign
 - **Find similar photos** from any photo in your library, and **browse by month** — click a month to see only it, or open **Photos from this day** from any photo. Burst shots and duplicates are folded into one tile and can be stepped through in the preview.
 - **Preview**: zoom into the original (click, or Ctrl+scroll), select photos (`X`), slideshow, full screen, copy the image (Ctrl+C), show it in its folder. Right-click a photo for these actions anywhere in the app.
 - **Organize**: select several photos (Ctrl/Shift+click, Ctrl+A), then copy their paths, show them in File Explorer or export copies to a folder.
-- **Your library, your folders**: add folders in Settings or drag them into the window; NAS and external drives that may be offline are fine; JPG, PNG, WebP, BMP and HEIC. New, changed and deleted photos are picked up at startup, and the first indexing shows photos as it goes.
+- **Your library, your folders**: add folders in Settings or drag them into the window; NAS and external drives that may be offline are fine; JPG, PNG, WebP, BMP, HEIC and JPEG XL (`.jxl`). New, changed and deleted photos are picked up at startup, and the first indexing shows photos as it goes.
 - **Interface in English and Simplified Chinese**, following your system language.
 
 Your photo folders are only read — nothing is modified or moved, and export makes copies. Press `?` in the app for keyboard shortcuts.
@@ -82,7 +82,7 @@ Text-to-image search needs a model that puts photos and sentences into the same 
 
 **Does it delete duplicates for me?** No. The app never deletes, moves or changes your photos. **Duplicates** only lists them: select the ones you don't need, click **Show in folder**, and delete them in File Explorer (they go to the Recycle Bin). The suggested photo to keep is simply the one with the highest resolution, then the largest file — check each group before deleting.
 
-**Which images can I search with?** JPEG, PNG, WebP, BMP, GIF and HEIC, up to 50 MB. The picture doesn't need to be in your library; it is only used for that search and is not saved.
+**Which images can I search with?** JPEG, PNG, WebP, BMP, GIF, HEIC and JPEG XL (`.jxl`), up to 50 MB. The picture doesn't need to be in your library; it is only used for that search and is not saved.
 
 **The interface is in the wrong language.** It follows your Windows display language. Change it in Library settings → Language.
 
@@ -168,7 +168,7 @@ npm --prefix app test   # UI strings, syntax and date parsing
 ## Acknowledgements
 
 - [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) by Google DeepMind (Apache 2.0)
-- [uv](https://github.com/astral-sh/uv), [sentence-transformers](https://www.sbert.net/), [Tauri](https://tauri.app/), [FastAPI](https://fastapi.tiangolo.com/), [pillow-heif](https://github.com/bigcat88/pillow_heif)
+- [uv](https://github.com/astral-sh/uv), [sentence-transformers](https://www.sbert.net/), [Tauri](https://tauri.app/), [FastAPI](https://fastapi.tiangolo.com/), [pillow-heif](https://github.com/bigcat88/pillow_heif), [pillow-jxl-plugin](https://github.com/Isotr0py/pillow-jpegxl-plugin)
 - Demo photos in the screenshots: [Unsplash](https://unsplash.com/) via [Lorem Picsum](https://picsum.photos/), under the Unsplash License
 
 ## License
