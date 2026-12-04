@@ -4,6 +4,29 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Added
+
+- **Select in preview**: select or deselect the current photo directly in the preview bar or with `X` (disabled when stepping onto a non-cover burst member so the wrong photo is never toggled).
+- **Keyboard & accessibility support**: full keyboard navigation (`↑`/`↓`/`Home`/`End`) in the date menu, combobox/ARIA states on search suggestions, backdrop click to close Settings and Help dialogs (`?` also toggles Help), restored focus and keyboard positioning for context menus, visible focus rings on selected tiles, and WCAG AA contrast for dark-mode action and error colors.
+- **Subtle progress & status feedback**: a lightweight top progress bar when switching views or scanning duplicates (respecting reduced motion), a burst position badge in clean preview mode, a pulsing status dot reserved for active work (steady for warnings and errors), hover/focus-pausing toasts that avoid covering the error banner, `GB` size formatting, and localized last-scan time in Settings.
+- **Broader Chinese date expressions**: query parsing now also recognizes `YYYY/MM/DD`, `YYYY.M.D`, “最近两个星期”, and “上周”.
+- **CI, pre-release & test coverage**: added a parallel Rust `cargo check`/`clippy`/`test` job, least-privilege permissions, and PR concurrency cancellation to CI; split the Release workflow into read-only `build` and tag-gated `publish` jobs with automatic `--prerelease` support and SemVer ↔ PEP 440 version verification; added JS syntax checks, dynamic locale discovery, dead-key detection, and expanded backend and Rust tests.
+
+### Changed
+
+- **Faster indexing, grouping & startup**: burst grouping and near-duplicate detection now use blocked upper-triangular scans and text debiasing folds into a single vector dot product (faster with lower peak memory/VRAM); debiasing background text vectors are cached in SQLite for faster CPU startups; snapshot loading avoids redundant rebuilds and parses timestamps faster; SQLite runs in WAL mode with incremental group updates.
+- **More responsive indexing & folder changes**: changing photo folders immediately cancels an in-progress indexing pass and rescans cleanly; indexing uses streaming prefetch with CPU-friendly batch sizes (2 on CPU, 8 on GPU) so searches stay responsive while indexing.
+- **Smoother large libraries & faster previews**: eliminated O(N²) grid lookups with cached tile references, bounded keyboard navigation, and `IntersectionObserver` infinite scroll; `/photo` serves normal-orientation JPEG originals directly when already within preview bounds, scales large images down before EXIF transpose, and uses `no-cache` with `ETag`/`304` on `/thumb` and `/photo` so edited files refresh immediately.
+- **Preview & layout polish**: clicking the dark margin outside a photo closes the preview while clicking inside zooms around that point; preview navigation and close buttons use dark translucent backing and always-visible captions use a stronger gradient over bright photos; clicking a month heading pushes onto the navigation stack so Back (`Alt+←`) returns to where you were; the toolbar, status text, and date menu adapt cleanly to half-screen and narrow windows.
+- **Governance, scripts & docs**: pinned `ruff` and `httpx` in `pyproject.toml` `[dependency-groups] dev` and `uv.lock`; hardened `build_release.ps1` (custom `CARGO_HOME`/`RUSTUP_HOME` remapping and scanning, `uv.exe` and stage smoke checks), `sample_photos.py` (`.webp`/`.bmp`, filename collision handling, safer manifest default), and `start-with-china-mirrors.cmd` (`setlocal` and missing-exe prompt); updated bilingual `README`, `CONTRIBUTING`, `SECURITY`, and GitHub issue/PR templates.
+
+### Fixed
+
+- **Preview zoom, refresh & view state**: fixed small-image zoom floor, short-image centering, scrollbar drag interference, and high-res reload edge cases; stopped background auto-refresh from replacing the grid behind an open preview; fixed multi-select `Enter`, stale search/image-search responses, and empty date-filtered views (now showing a clear empty state with “Clear date filter” instead of the welcome card, and resetting date filters on Home).
+- **Invalid calendar dates**: rejected impossible dates such as `2025-02-30` or `4月31日` instead of silently rolling them into the next month, and constrained parsed years to 1990–2100.
+- **Folder scanning & image resilience**: isolated unreadable subfolders so one permission error no longer marks the entire root folder offline or drops its index; skipped OS and NAS system folders (`$RECYCLE.BIN`, `System Volume Information`, `@eaDir`, `#recycle`, `__MACOSX`, `.Trash*`, `.Spotlight-V100`, `.fseventsd`); preserved or light-composited transparent PNG/WebP images instead of turning alpha black; added fallbacks for multi-tag/zeroed EXIF dates, extreme `mtime` values, decompression bombs, NaN/Inf scores, and offline original metadata.
+- **Desktop shell & file safety**: fixed Tauri pipe reading for non-UTF-8/GBK output with line-length caps to prevent deadlocks, serialized async backend restarts with generation checks to avoid race conditions and stale PID kills, and verified the venv Python executable exists; switched `config.json` saves to atomic writes, added `backend.log` rotation, and prevented repeated exports of conflicting filenames from creating endless `_2`/`_3` duplicates.
+
 ## [0.4.0] - 2026-10-08
 
 ### Added
