@@ -25,23 +25,38 @@ def find_groups(mat, times):
         return a
 
     for start in range(0, n, STEP):
-        sims = (mat[start:start + STEP] @ mat.T).float()
-        near = (t[start:start + STEP, None] - t[None, :]).abs() <= BURST_WINDOW  # 时间未知时为 NaN，不算相近
-        hit = (sims >= DUP_SIM) | ((sims >= BURST_SIM) & near)
-        rows, cols = torch.nonzero(hit, as_tuple=True)
-        for a, b in zip((rows + start).tolist(), cols.tolist(), strict=True):
-            if a < b:
-                ra, rb = find(a), find(b)
-                if ra != rb:
-                    parent[max(ra, rb)] = min(ra, rb)
+        end = min(start + STEP, n)
+        # 只算上三角块，避免重复算下三角；先筛出达到连拍阈值的极少候选对，再按需查时间差，消除 STEP × N 的 float64 矩阵
+        sims = (mat[start:end] @ mat[start:].T).float()
+        rows, cols = torch.nonzero(sims >= BURST_SIM, as_tuple=True)
+        if rows.numel() == 0:
+            continue
+        keep = rows < cols
+        if not keep.any():
+            continue
+        rows, cols = rows[keep], cols[keep]
+        pair_sims = sims[rows, cols]
+        a_idx = rows + start
+        b_idx = cols + start
+        near = (t[a_idx] - t[b_idx]).abs() <= BURST_WINDOW  # 时间未知时为 NaN，不算相近
+        hit = (pair_sims >= DUP_SIM) | near
+        if not hit.any():
+            continue
+        for a, b in zip(a_idx[hit].tolist(), b_idx[hit].tolist(), strict=True):
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[max(ra, rb)] = min(ra, rb)
     return [find(i) for i in range(n)]
 
 
 def regroup(con, ids, mat, times):
-    """重新分组并写回 photos.group_id（值为组内第一张的 id）；返回多于一张的组数。"""
+    """重新分组并写回 photos.group_id（值为组内第一张的 id）；只更新实际变化的行，返回多于一张的组数。"""
     roots = find_groups(mat, times)
-    con.executemany("UPDATE photos SET group_id=? WHERE id=?", [(ids[r], ids[i]) for i, r in enumerate(roots)])
-    con.commit()
+    existing = dict(con.execute("SELECT id, group_id FROM photos").fetchall())
+    updates = [(ids[r], ids[i]) for i, r in enumerate(roots) if existing.get(ids[i]) != ids[r]]
+    if updates:
+        con.executemany("UPDATE photos SET group_id=? WHERE id=?", updates)
+        con.commit()
     sizes = {}
     for r in roots:
         sizes[r] = sizes.get(r, 0) + 1

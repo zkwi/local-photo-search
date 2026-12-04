@@ -16,6 +16,7 @@ from .grouping import STEP
 SAME_SIM, SAME_HASH = 0.995, 2  # 完全相同：再加上文件大小、尺寸一样（多是备份或拷贝出来的）
 NEAR_SIM, NEAR_HASH = 0.80, 4  # 几乎相同：微信压缩副本的相似度最低约 0.83，dHash 相差 0~1 位，调色后 0~4 位
 CATEGORIES = ("identical", "near", "similar")  # 也是列表里的先后顺序
+FLAT_HASH_MAX = np.uint64(2**64 - 1)
 
 
 def hash_bits(hashes):
@@ -27,22 +28,34 @@ def hash_bits(hashes):
 def near_pairs(snap):
     """看起来几乎一样的照片对（行号，可能已在同一组）。"""
     # 纯黑、纯白这类没有明暗变化的图 dHash 全是 0 或全是 1，彼此“相同”却不是同一张，不参与
-    flat = (snap.hashes == 0) | (snap.hashes == np.uint64(2**64 - 1))
+    flat = (snap.hashes == 0) | (snap.hashes == FLAT_HASH_MAX)
     usable = torch.from_numpy(snap.hashed & ~flat).to(snap.mat.device) & ~snap.is_shot
     rows = torch.nonzero(usable).flatten()
     if len(rows) < 2:
         return []
     mat = snap.mat[rows]
-    bits = torch.from_numpy(hash_bits(snap.hashes)).to(mat.device, mat.dtype)[rows]
+    # 先切片有效索引再展开 64 位 dHash，避免对截图和无哈希照片白算
+    bits = torch.from_numpy(hash_bits(snap.hashes[rows.cpu().numpy()])).to(mat.device, mat.dtype)
+    min_dot = 64 - 2 * NEAR_HASH
     pairs = []
     for start in range(0, len(rows), STEP):
-        # 直接按原精度比较，不转 float32，大图库时显存省一半；±1 的点积是 −64~64 的整数，半精度也是精确的
-        sims = mat[start:start + STEP] @ mat.T
-        dots = bits[start:start + STEP] @ bits.T  # 相差 d 位时点积为 64 − 2d
-        a, b = torch.nonzero((sims >= NEAR_SIM) & (dots >= 64 - 2 * NEAR_HASH), as_tuple=True)
-        a = a + start
+        end = min(start + STEP, len(rows))
+        # ±1 的 64 维点积是 −64~64 的整数，半精度也是精确的；先算上三角 64 维筛出极少候选对，再算 768 维点积
+        dots = bits[start:end] @ bits[start:].T  # 相差 d 位时点积为 64 − 2d
+        a, b = torch.nonzero(dots >= min_dot, as_tuple=True)
+        if a.numel() == 0:
+            continue
         keep = a < b
-        pairs += zip(rows[a[keep]].tolist(), rows[b[keep]].tolist(), strict=True)
+        if not keep.any():
+            continue
+        a = a[keep] + start
+        b = b[keep] + start
+        for off in range(0, a.numel(), 4096):
+            ca, cb = a[off:off + 4096], b[off:off + 4096]
+            sims = (mat[ca].float() * mat[cb].float()).sum(dim=-1)
+            hit = sims >= NEAR_SIM
+            if hit.any():
+                pairs += zip(rows[ca[hit]].tolist(), rows[cb[hit]].tolist(), strict=True)
     return pairs
 
 
@@ -77,7 +90,9 @@ def describe(snap, ids):
     sims = (snap.mat[rows] @ snap.mat[rows].T).float().cpu().numpy()
     h = snap.hashes[rows]
     dist = np.bitwise_count(h[:, None] ^ h[None, :])
-    both = snap.hashed[rows][:, None] & snap.hashed[rows][None, :]
+    # 与 near_pairs / mark_same 一致：纯黑/纯白图的 dHash 全 0 或全 1，无区分度，不据此建议删除
+    valid_hash = snap.hashed[rows] & (h != 0) & (h != FLAT_HASH_MAX)
+    both = valid_hash[:, None] & valid_hash[None, :]
     shot = snap.is_shot[rows].cpu().numpy()
     size = np.array([meta[i].get("bytes") or -1 for i in order])
     w = np.array([meta[i]["width"] or 0 for i in order])

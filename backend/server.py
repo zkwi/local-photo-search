@@ -37,6 +37,7 @@ from .indexer import (
     THUMB_SIDE,
     dhash,
     embed_pending,
+    has_alpha,
     hash_pending,
     is_under,
     load_index,
@@ -44,6 +45,7 @@ from .indexer import (
     open_image,
     sync_files,
     timestamp,
+    to_rgb,
 )
 
 CFG = load_config()
@@ -69,6 +71,7 @@ class Snapshot:
     pos: dict = field(default_factory=dict)  # id → 行号
     group_of: dict = field(default_factory=dict)  # id → 组 id（连拍/重复照片）
     members: dict = field(default_factory=dict)  # 组 id → 组内照片 id（按拍摄时间）
+    recent: list = field(default_factory=list)  # 按拍摄时间倒序的全部照片 id
     folded: dict = field(default_factory=dict)  # 范围 → 按拍摄时间倒序、每组一张的 id 列表
     counts: dict = field(default_factory=dict)  # 范围 → 照片张数（不合并）
     time_of: dict = field(default_factory=dict)  # id → 拍摄时间戳（未知为 None）
@@ -97,6 +100,7 @@ class State:
     lock = threading.Lock()  # 模型编码串行执行
     scan_lock = threading.Lock()  # 同一时间只跑一次扫描/编码
     dup_lock = threading.Lock()  # 同一份快照的重复照片组只算一次
+    cancel_scan = threading.Event()  # 目录变更需要尽快重扫时，中止当前 hash/embed 任务
     rescan_again = False  # 扫描进行中又改了文件夹：结束后再扫一次
     queries = OrderedDict()  # 以图搜图：查询编号 → 图片向量，只留最近几个，翻页时用
     query_lock = threading.Lock()
@@ -150,7 +154,7 @@ def build_snapshot(with_vectors):
         if meta[i]["taken_at"]:
             years[meta[i]["taken_at"][:4]] = years.get(meta[i]["taken_at"][:4], 0) + 1
     snap = Snapshot(ids=ids, meta=meta, pos={pid: i for i, pid in enumerate(ids)}, group_of=group_of,
-                    members=members, folded=folded, counts=counts, time_of=time_of,
+                    members=members, recent=recent, folded=folded, counts=counts, time_of=time_of,
                     years=[[int(y), n] for y, n in sorted(years.items(), reverse=True)],
                     hashes=np.array([h or 0 for h in hashes], dtype=np.int64).view(np.uint64),
                     hashed=np.array([h is not None for h in hashes], dtype=bool))
@@ -191,8 +195,8 @@ def hash_missing(con):
     def progress(done, total):
         S.task = {"stage": "hash", "done": done, "total": total}
 
-    n = hash_pending(con, CFG, progress)
-    if n:
+    n = hash_pending(con, CFG, progress, cancel=S.cancel_scan)
+    if n and not S.cancel_scan.is_set():
         log.info("补算 dHash：%d 张", n)
         if S.snap is not None and S.snap.mat is not None:
             S.snap = build_snapshot(with_vectors=True)
@@ -200,25 +204,32 @@ def hash_missing(con):
 
 def index_new(con, sync):
     """编码新照片（边建边可搜：每完成约 1000 张、或每过 20 秒刷新一次），再重新分组。需要模型已加载。"""
+    if S.cancel_scan.is_set():
+        return
     if sync["pending"]:
         last = [0, time.monotonic()]  # 上次刷新时的张数、时间
 
         def progress(done, total):
             S.task = {"stage": "embed", "done": done, "total": total}
+            if S.cancel_scan.is_set():
+                return
             # 只按张数刷新的话，没有显卡时第一次建索引要等半小时才看得到照片
             if done - last[0] >= REFRESH_EVERY or (done > last[0] and time.monotonic() - last[1] >= REFRESH_SECONDS):
                 last[:] = [done, time.monotonic()]
                 S.snap = build_snapshot(with_vectors=True)
 
-        stats = embed_pending(con, S.model, CFG, progress, lock=S.lock)
-        S.snap = build_snapshot(with_vectors=True)
+        stats = embed_pending(con, S.model, CFG, progress, lock=S.lock, cancel=S.cancel_scan)
+        if stats["embedded"] or not stats["cancelled"]:
+            S.snap = build_snapshot(with_vectors=True)
         log.info("新照片编码完成：%s", stats)
-    if needs_regroup(con):  # 有新照片或旧索引还没分过组
+        if stats["cancelled"] or S.cancel_scan.is_set():
+            return
+    if needs_regroup(con) and not S.cancel_scan.is_set():  # 有新照片或旧索引还没分过组
         from .grouping import regroup
 
         S.task = {"stage": "group"}
         snap = S.snap
-        n = regroup(con, snap.ids, snap.mat, [timestamp(snap.meta[i]["taken_at"]) for i in snap.ids])
+        n = regroup(con, snap.ids, snap.mat, [snap.time_of[i] for i in snap.ids])
         S.snap = build_snapshot(with_vectors=True)
         log.info("连拍/重复照片分组完成：%d 组", n)
     S.last_scan = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -226,6 +237,7 @@ def index_new(con, sync):
 
 def boot():
     S.scan_lock.acquire()
+    S.cancel_scan.clear()
     try:
         S.snap = build_snapshot(with_vectors=False)
         S.phase = "loading"
@@ -274,23 +286,30 @@ def scan_finished():
         rescan()
 
 
-def rescan():
+def rescan(cancel_current=False):
     """后台重新扫描一次。已有扫描在跑时记下来，等它结束后再扫；返回 "started" 或 "queued"。"""
     if not S.scan_lock.acquire(blocking=False):
         S.rescan_again = True
-        return "queued"
+        if cancel_current:
+            S.cancel_scan.set()
+        if not S.scan_lock.acquire(blocking=False):
+            return "queued"
+        S.rescan_again = False
+    S.cancel_scan.clear()
 
     def run():
+        con = None
         try:
             con = open_db(CFG["index_dir"])
             sync = scan(con)
             hash_missing(con)
             index_new(con, sync)
-            con.close()
         except Exception as e:
             log.exception("扫描失败")
             S.warning = error_info(e, "scan_failed")
         finally:
+            if con is not None:
+                con.close()
             scan_finished()
 
     threading.Thread(target=run, daemon=True).start()
@@ -322,6 +341,7 @@ def page_by_score(snap, scores, offset, limit, kind, exclude=None, start=None, e
     """按分数排序后每组只取得分最高的一张，返回 (这一页, 后面是否还有)。exclude 所在的整组不出现。"""
     import torch
 
+    scores = torch.nan_to_num(scores, nan=float("-inf"), posinf=float("-inf"), neginf=float("-inf"))
     if kind != "all":
         scores = scores.masked_fill(snap.is_shot if kind == "photo" else ~snap.is_shot, float("-inf"))
     if start is not None or end is not None:
@@ -383,9 +403,17 @@ def recent(offset: int = OFFSET, limit: int = LIMIT, kind: str = KIND, start: fl
     ids = snap.folded[kind]
     photos = snap.counts[kind]
     if start is not None or end is not None:
-        ids = [i for i in ids if in_range(snap.time_of[i], start, end)]
-        photos = sum(1 for i in snap.ids if (kind == "all" or snap.meta[i]["kind"] == kind)
-                     and in_range(snap.time_of[i], start, end))
+        # 先按范围与时间筛选，再按组折叠：与 photos 计数及 /api/search 口径一致
+        order = snap.recent or sorted(snap.ids, key=lambda i: snap.meta[i]["taken_at"] or "", reverse=True)
+        allowed = [i for i in order if (kind == "all" or snap.meta[i]["kind"] == kind)
+                   and in_range(snap.time_of[i], start, end)]
+        photos = len(allowed)
+        seen, ids = set(), []
+        for i in allowed:
+            g = snap.group_of[i]
+            if g not in seen:
+                seen.add(g)
+                ids.append(i)
     return {"results": [item(snap, i) for i in ids[offset:offset + limit]], "has_more": offset + limit < len(ids),
             "total": len(ids), "photos": photos}
 
@@ -402,13 +430,17 @@ def group(pid: int):
 @app.get("/api/search")
 def search(q: str = Query(..., min_length=1, max_length=200), offset: int = OFFSET, limit: int = LIMIT,
            kind: str = KIND, start: float | None = None, end: float | None = None):
+    text = q.strip()
+    if not text:
+        raise HTTPException(400, {"code": "invalid_request"})
     snap = get_snap(need_vectors=True)
     t0 = time.perf_counter()
-    from .calibration import penalize_screenshots
+    vec = query_vector(text)
+    scores = (snap.mat @ vec.to(snap.mat.device, snap.mat.dtype)).float() - snap.bias
+    if kind == "all":
+        from .calibration import penalize_screenshots
 
-    vec = query_vector(q.strip())
-    scores = penalize_screenshots((snap.mat @ vec.to(snap.mat.device, snap.mat.dtype)).float() - snap.bias,
-                                  snap.is_shot)
+        scores = penalize_screenshots(scores, snap.is_shot)
     hits, more = page_by_score(snap, scores, offset, limit, kind, start=start, end=end)
     return {"results": hits, "has_more": more, "took_ms": round((time.perf_counter() - t0) * 1000)}
 
@@ -579,16 +611,28 @@ def library():
     dirs = [{"path": d, "photos": sum(is_under(p, d) for p in paths), "online": os.path.isdir(d)}
             for d in CFG["photo_dirs"]]
     index_dir = Path(CFG["index_dir"])
+    db_bytes = 0
+    for name in ("index.db", "index.db-wal", "index.db-shm"):
+        try:
+            db_bytes += (index_dir / name).stat().st_size
+        except OSError:
+            pass
+    thumbs_bytes = 0
     try:
         with os.scandir(index_dir / "thumbs") as it:
-            thumbs_bytes = sum(e.stat().st_size for e in it if e.is_file())
+            for e in it:
+                try:
+                    if e.is_file():
+                        thumbs_bytes += e.stat().st_size
+                except OSError:
+                    pass
     except OSError:
-        thumbs_bytes = 0
+        pass
     return {"dirs": dirs, "index_dir": str(index_dir), "model": CFG["model"],
             "device": str(S.model.device) if S.model else None,
-            "count": len(paths), "screenshots": snap.counts["screenshot"] if snap else 0,
+            "count": len(paths), "screenshots": snap.counts.get("screenshot", 0) if snap else 0,
             "groups": sum(len(g) > 1 for g in snap.members.values()) if snap else 0,
-            "index_bytes": (index_dir / "index.db").stat().st_size + thumbs_bytes,
+            "index_bytes": db_bytes + thumbs_bytes,
             "last_scan": S.last_scan, "busy": S.scan_lock.locked()}
 
 
@@ -618,14 +662,17 @@ def update_library(body: LibraryUpdate):
             path = str(p)
         if path not in dirs:
             dirs.append(path)
+    changed = set(dirs) != set(CFG["photo_dirs"])
     save_photo_dirs(dirs)
     CFG["photo_dirs"] = dirs
     log.info("照片文件夹改为：%s", dirs)
     if S.phase != "ready":
         # 启动流程（含模型加载）持有扫描锁，结束时会看到这个标记并重新扫描；这里不能直接扫，模型还没有
         S.rescan_again = True
+        if changed:
+            S.cancel_scan.set()
         return {"photo_dirs": dirs, "rescan": "after_load"}
-    return {"photo_dirs": dirs, "rescan": rescan()}
+    return {"photo_dirs": dirs, "rescan": rescan(cancel_current=changed)}
 
 
 class PathList(BaseModel):
@@ -725,13 +772,27 @@ def photo(pid: int, max_side: int = Query(2048, ge=256, le=8192), fmt: str = Que
     info = S.snap.meta.get(pid) if S.snap else None
     if not info:
         raise HTTPException(404, {"code": "photo_not_found"})
+    path = info["path"]
+    passthrough = False
     try:
-        with Image.open(info["path"]) as im:
-            im.draft("RGB", (max_side, max_side))
-            im = ImageOps.exif_transpose(im).convert("RGB")
-    except OSError as e:
+        with Image.open(path) as im:
+            orient = im.getexif().get(274)
+            # 方向正常且不超过预览尺寸的 JPEG 直接返回原文件，避免重复解码与二次有损压缩
+            if (fmt == "jpeg" and im.format == "JPEG" and im.mode in ("RGB", "L")
+                    and orient in (None, 1) and max(im.size) <= max_side):
+                passthrough = True
+            else:
+                im.draft("RGB", (max_side, max_side))
+                im.thumbnail((max_side, max_side))  # 先缩再转正，大图节省内存峰值
+                im = ImageOps.exif_transpose(im)
+                if fmt == "png":
+                    im = im.convert("RGBA") if has_alpha(im) else (im if im.mode == "RGB" else im.convert("RGB"))
+                else:
+                    im = to_rgb(im)
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as e:
         raise HTTPException(404, {"code": "original_unavailable"}) from e
-    im.thumbnail((max_side, max_side))
+    if passthrough:
+        return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "max-age=3600"})
     buf = io.BytesIO()
     if fmt == "png":  # 剪贴板只接受 PNG
         im.save(buf, "PNG", compress_level=1)
@@ -746,15 +807,15 @@ def info(pid: int):
     meta = S.snap.meta.get(pid) if S.snap else None
     if not meta:
         raise HTTPException(404, {"code": "photo_not_found"})
-    out = {"bytes": None, "camera": None}
+    out = {"bytes": meta.get("bytes"), "camera": None}
     try:
         out["bytes"] = os.path.getsize(meta["path"])
         with Image.open(meta["path"]) as im:
             exif = im.getexif()
         make, model = str(exif.get(271) or "").strip("\x00 "), str(exif.get(272) or "").strip("\x00 ")
-        out["camera"] = model if make.lower() in model.lower() else f"{make} {model}".strip()
-    except OSError:
-        pass  # 原图不可访问时只返回空值，界面照常显示其他信息
+        out["camera"] = (model if make.lower() in model.lower() else f"{make} {model}".strip()) or None
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        pass  # 原图不可访问或损坏时回退索引里的文件大小，界面照常显示其他信息
     return out
 
 

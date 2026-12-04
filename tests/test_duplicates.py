@@ -104,3 +104,26 @@ def test_screenshots_are_never_near_duplicates():
              (2, vec(0, 0.985), H ^ 3, 465_000, (1260, 2800), "2026-09-01 06:03:27", True, 1)]
     (group,) = find_duplicates(snapshot(shots))
     assert group["cat"] == "similar" and set(group["roles"].values()) == {"similar"} and group["extra"] == 0
+
+
+def test_describe_ignores_flat_black_and_white_dhash_in_same_group():
+    """同一连拍组内的纯黑/纯白图（dHash 为 0 或全 1）：describe 不能据此标成 identical 或 near。"""
+    rows = [
+        (1, vec(0), 0, 100_000, BIG, "2025-02-01 00:00:00", False, 1),
+        (2, vec(0, 0.999), 0, 100_000, BIG, "2025-02-01 00:00:01", False, 1),
+        (3, vec(2), -1, 200_000, BIG, "2025-02-02 00:00:00", False, 3),  # int64(-1) == uint64(2**64 - 1)
+        (4, vec(2, 0.999), -1, 150_000, BIG, "2025-02-02 00:00:01", False, 3),
+    ]
+    groups = find_duplicates(snapshot(rows))
+    assert len(groups) == 2
+    for g in groups:
+        assert g["cat"] == "similar" and set(g["roles"].values()) == {"similar"} and g["extra"] == 0
+
+
+def test_near_pairs_across_step_chunks(monkeypatch):
+    from backend import duplicates
+
+    monkeypatch.setattr(duplicates, "STEP", 2)
+    groups = find_duplicates(snapshot(LIBRARY))
+    assert [g["cat"] for g in groups] == ["identical", "near", "similar"]
+    assert [g["ids"] for g in groups] == [[1, 2], [3, 4], [8, 7]]

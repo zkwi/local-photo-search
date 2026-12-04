@@ -1,11 +1,26 @@
+import errno
 import io
+import os
+import threading
 
 import numpy as np
+import torch
 from conftest import make_photo
 from PIL import Image
 
 from backend.common import open_db
-from backend.indexer import dhash, embed_pending, hash_pending, is_under, photo_kind, prepare, sync_files
+from backend.indexer import (
+    dhash,
+    embed_pending,
+    exif_time,
+    hash_pending,
+    is_under,
+    needs_regroup,
+    open_image,
+    photo_kind,
+    prepare,
+    sync_files,
+)
 
 
 def smooth_image(seed, size=(800, 600)):
@@ -128,3 +143,181 @@ def test_changed_file_and_old_index_get_new_dhash(library):
     make_photo(a, color=(10, 20, 30), size=(70, 50))  # 照片被改过
     sync_files(con, cfg)
     assert con.execute("SELECT dhash FROM photos WHERE path=?", (str(a),)).fetchone()[0] is None
+
+
+def test_open_db_enables_wal_and_busy_timeout(tmp_path):
+    con = open_db(tmp_path)
+    try:
+        assert con.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        assert con.execute("PRAGMA synchronous").fetchone()[0] == 1  # NORMAL
+        assert con.execute("PRAGMA busy_timeout").fetchone()[0] == 15000
+    finally:
+        con.close()
+
+
+def test_scan_isolates_subdir_permission_error_and_skips_system_dirs(library, monkeypatch):
+    """单个子目录无权限时只跳过该子目录，不能把整个根目录标成 offline；系统/NAS 缩略图目录一律跳过。"""
+    photos, cfg = library
+    make_photo(photos / "root.jpg")
+    (photos / "ok").mkdir()
+    make_photo(photos / "ok" / "good.jpg")
+    restricted = photos / "restricted"
+    restricted.mkdir()
+    make_photo(restricted / "secret.jpg")
+    for name in ("@eaDir", "$RECYCLE.BIN", "System Volume Information", "#recycle", "__MACOSX", ".Trash-1000"):
+        d = photos / name
+        d.mkdir()
+        make_photo(d / "ignored.jpg")
+
+    real_scandir = os.scandir
+
+    def fake_scandir(path):
+        if os.path.normcase(str(path)) == os.path.normcase(str(restricted)):
+            raise PermissionError("access denied")
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+    con = open_db(cfg["index_dir"])
+    try:
+        result = sync_files(con, cfg)
+        assert result == {"removed": 0, "offline": [], "pending": 2}
+        paths = {r[0] for r in con.execute("SELECT path FROM photos")}
+        assert paths == {str(photos / "root.jpg"), str(photos / "ok" / "good.jpg")}
+    finally:
+        con.close()
+
+
+def test_scan_protects_disconnected_subdir_index(library, monkeypatch):
+    """子目录遇到非权限类断连（如 EIO）时跳过但保护其已有索引，避免误删。"""
+    photos, cfg = library
+    make_photo(photos / "root.jpg")
+    sub = photos / "mount"
+    sub.mkdir()
+    make_photo(sub / "keep.jpg")
+    con = open_db(cfg["index_dir"])
+    try:
+        assert sync_files(con, cfg)["pending"] == 2
+        real_scandir = os.scandir
+
+        def fake_scandir(path):
+            if os.path.normcase(str(path)) == os.path.normcase(str(sub)):
+                raise OSError(errno.EIO, "network disconnected")
+            return real_scandir(path)
+
+        monkeypatch.setattr(os, "scandir", fake_scandir)
+        res = sync_files(con, cfg)
+        assert res["offline"] == [] and res["removed"] == 0
+        assert con.execute("SELECT COUNT(*) FROM photos").fetchone()[0] == 2
+    finally:
+        con.close()
+
+
+def test_exif_time_fallback_and_suffixes():
+    exif = Image.Exif()
+    exif.get_ifd(0x8769)[36867] = "0000:00:00 00:00:00"
+    exif.get_ifd(0x8769)[36868] = "2024:06:15 08:09:10.456+08:00"
+    assert exif_time(exif) == "2024-06-15 08:09:10"
+
+    exif2 = Image.Exif()
+    exif2[306] = "2023:12:31 23:59:59Z"
+    assert exif_time(exif2) == "2023-12-31 23:59:59"
+
+    exif3 = Image.Exif()
+    exif3.get_ifd(0x8769)[36867] = "0000:00:00 00:00:00"
+    assert exif_time(exif3) is None
+
+
+def test_prepare_handles_extreme_mtime_and_transparent_png(tmp_path):
+    """异常 mtime_ns（负数或超范围）回退 taken=None 而非抛错；透明 PNG 合成浅色底而非纯黑。"""
+    src = tmp_path / "alpha.png"
+    rgba = Image.new("RGBA", (64, 48), (0, 0, 0, 0))
+    for x in range(20, 44):
+        for y in range(12, 36):
+            rgba.putpixel((x, y), (20, 30, 40, 255))
+    rgba.save(src, "PNG")
+
+    im, w, h, taken, _ = prepare(src, tmp_path / "t1.jpg", -10**18)
+    assert (w, h) == (64, 48) and taken is None
+    assert im.getpixel((0, 0)) == (255, 255, 255)  # 透明背景合成浅色底
+    assert im.getpixel((32, 24)) == (20, 30, 40)
+
+    _, _, _, taken_huge, _ = prepare(src, tmp_path / "t2.jpg", 10**22)
+    assert taken_huge is None
+
+
+def test_open_image_thumbnail_before_transpose_preserves_rotation(tmp_path):
+    """大图先 thumbnail 再 exif_transpose：方向 6 旋转后宽高与像素位置均正确。"""
+    img = Image.new("RGB", (1600, 800), (10, 10, 10))
+    for x in range(200):
+        for y in range(200):
+            img.putpixel((x, y), (250, 20, 20))  # 原始左上角红色
+    exif = Image.Exif()
+    exif[274] = 6  # 顺时针旋转 90°：原始左上角应落到旋转后的右上角
+    path = tmp_path / "big.png"
+    img.save(path, "PNG", exif=exif.tobytes())
+
+    out, w, h, _ = open_image(path)
+    assert (w, h) == (800, 1600)
+    assert out.size == (512, 1024)
+    r, g, b = out.getpixel((500, 10))  # 旋转后的右上角应为红色
+    assert r > 220 and g < 40 and b < 40
+
+
+def test_signature_change_clears_group_id(library):
+    photos, cfg = library
+    make_photo(photos / "a.jpg")
+    con = open_db(cfg["index_dir"])
+    try:
+        sync_files(con, cfg)
+        con.execute("UPDATE photos SET embedding=x'0000', group_id=1")
+        con.commit()
+        assert not needs_regroup(con)
+        sync_files(con, {**cfg, "model": "other/model"})
+        emb, gid = con.execute("SELECT embedding, group_id FROM photos").fetchone()
+        assert emb is None and gid is None
+    finally:
+        con.close()
+
+
+def test_embed_cpu_batch_size_and_cancel(library):
+    photos, cfg = library
+    for k in range(8):
+        make_photo(photos / f"p{k:02}.jpg", color=(k * 20, 60, 40))
+    con = open_db(cfg["index_dir"])
+    try:
+        sync_files(con, cfg)
+        cancel = threading.Event()
+
+        class CpuCancellingModel(CountingModel):
+            device = torch.device("cpu")
+
+            def encode(self, items, **kw):
+                out = super().encode(items, **kw)
+                cancel.set()  # 编完第一批（2 张）后触发取消
+                return out
+
+        model = CpuCancellingModel()
+        stats = embed_pending(con, model, cfg, cancel=cancel)
+        assert model.calls == [2]
+        assert stats["cancelled"] is True and stats["embedded"] == 2
+        embedded_count = con.execute("SELECT COUNT(*) FROM photos WHERE embedding IS NOT NULL").fetchone()[0]
+        assert embedded_count == 2
+    finally:
+        con.close()
+
+
+def test_hash_pending_respects_cancel(library):
+    photos, cfg = library
+    a = make_photo(photos / "a.jpg")
+    con = open_db(cfg["index_dir"])
+    try:
+        sync_files(con, cfg)
+        con.execute("UPDATE photos SET embedding=x'00', dhash=NULL")
+        aid = con.execute("SELECT id FROM photos WHERE path=?", (str(a),)).fetchone()[0]
+        smooth_image(0).save(f"{cfg['index_dir']}/thumbs/{aid}.jpg")
+        cancel = threading.Event()
+        cancel.set()
+        assert hash_pending(con, cfg, cancel=cancel) == 0
+        assert con.execute("SELECT dhash FROM photos WHERE id=?", (aid,)).fetchone()[0] is None
+    finally:
+        con.close()

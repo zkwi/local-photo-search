@@ -1,8 +1,9 @@
 """排序相关的纯计算：连拍分组、截图减分、每组只取一张的翻页、时间与范围筛选。不需要模型。"""
 import torch
 
-from backend.calibration import SCREENSHOT_PENALTY, penalize_screenshots
-from backend.grouping import find_groups
+from backend.calibration import SCREENSHOT_PENALTY, penalize_screenshots, text_bias
+from backend.common import open_db
+from backend.grouping import find_groups, regroup
 
 
 def unit(*rows):
@@ -72,3 +73,76 @@ def test_page_folds_groups_and_filters():
 
     hits, _ = page_by_score(snap, scores.clone(), 0, 10, "all", exclude=10)
     assert [h["id"] for h in hits] == [13, 12]  # 找相似时，原图所在的整组都不出现
+
+
+def test_text_bias_matches_full_matmul():
+    gen = torch.Generator().manual_seed(7)
+    bg = torch.randn((94, 32), generator=gen)
+    bg = bg / bg.norm(dim=1, keepdim=True)
+    mat = torch.randn((40, 32), generator=gen)
+    mat = mat / mat.norm(dim=1, keepdim=True)
+
+    ref = (bg @ mat.T).float().mean(0)
+    assert torch.allclose(text_bias(bg, mat), ref, atol=1e-6)
+    ref16 = (bg.half() @ mat.half().T).float().mean(0)
+    assert torch.allclose(text_bias(bg, mat.half()), ref16, atol=5e-4)
+
+
+def test_find_groups_across_step_chunks(monkeypatch):
+    from backend import grouping
+
+    t0 = 1_700_000_000.0
+    # 0 与 1 为 1 分钟内连拍；3 与 0 相似度 >= 0.98（跨天拷贝）；4 与 0/3 仅达连拍阈值但超时间窗
+    mat = unit([1, 0, 0], [1, 0.3, 0], [0, 1, 0], [1, 0.05, 0], [1, -0.3, 0], [0, 0, 1])
+    times = [t0, t0 + 60, t0 + 120, t0 + 86400, t0 + 7200, None]
+    expected = find_groups(mat, times)
+    monkeypatch.setattr(grouping, "STEP", 2)
+    roots = find_groups(mat, times)
+    assert roots == expected == [0, 0, 2, 0, 4, 5]
+
+
+def test_regroup_only_updates_changed_rows(tmp_path):
+    con = open_db(tmp_path)
+    try:
+        for i in (1, 2, 3):
+            con.execute("INSERT INTO photos(id, path, size, mtime_ns, embedding) VALUES (?,?,?,?,?)",
+                        (i, f"/p/{i}.jpg", 100, 1, b"\x00\x00"))
+        con.commit()
+        mat = unit([1, 0, 0], [1, 0.05, 0], [0, 1, 0])
+        times = [100.0, 110.0, 200.0]
+
+        before = con.total_changes
+        assert regroup(con, [1, 2, 3], mat, times) == 1
+        assert con.total_changes - before == 3
+
+        before = con.total_changes
+        assert regroup(con, [1, 2, 3], mat, times) == 1
+        assert con.total_changes - before == 0  # 分组未变，不重写任何行
+
+        con.execute("INSERT INTO photos(id, path, size, mtime_ns, embedding) VALUES (4, '/p/4.jpg', 100, 1, ?)",
+                    (b"\x00\x00",))
+        con.commit()
+        mat4 = unit([1, 0, 0], [1, 0.05, 0], [0, 1, 0], [0, 0, 1])
+        before = con.total_changes
+        assert regroup(con, [1, 2, 3, 4], mat4, times + [300.0]) == 1
+        assert con.total_changes - before == 1  # 只写新增的那 1 行
+    finally:
+        con.close()
+
+
+def test_page_by_score_handles_nan_and_inf():
+    from backend.server import Snapshot, page_by_score
+
+    ids = [1, 2, 3]
+    meta = {i: {"path": f"/p/{i}.jpg", "name": f"{i}.jpg", "width": 1, "height": 1, "taken_at": None, "kind": "photo"}
+            for i in ids}
+    snap = Snapshot(ids=ids, meta=meta, pos={1: 0, 2: 1, 3: 2}, group_of={1: 1, 2: 2, 3: 3},
+                    members={1: [1], 2: [2], 3: [3]})
+    snap.is_shot = torch.tensor([False, False, False])
+    snap.times = torch.tensor([100.0, 100.0, 100.0], dtype=torch.float64)
+
+    hits, more = page_by_score(snap, torch.tensor([float("nan"), 0.7, float("inf")]), 0, 10, "all")
+    assert [h["id"] for h in hits] == [2] and hits[0]["score"] == 0.7 and not more
+
+    empty, more = page_by_score(snap, torch.tensor([float("nan"), float("nan"), float("nan")]), 0, 10, "all")
+    assert empty == [] and not more

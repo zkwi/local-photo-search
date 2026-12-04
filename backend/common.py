@@ -83,6 +83,9 @@ def save_photo_dirs(dirs):
 
 def open_db(index_dir):
     con = sqlite3.connect(Path(index_dir) / "index.db", check_same_thread=False)
+    con.execute("PRAGMA busy_timeout=15000")
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA synchronous=NORMAL")
     con.executescript(SCHEMA)
     # 旧索引库补列：group_id、dhash 是后加的
     cols = {r[1] for r in con.execute("PRAGMA table_info(photos)")}

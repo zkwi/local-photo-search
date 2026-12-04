@@ -24,7 +24,7 @@ def background_embeddings(model):
 
 def text_bias(bg, mat):
     """每张图对通用文本的平均相似度（长度 N 的 float32 张量，与 mat 同设备）。"""
-    return (bg.to(mat.device, mat.dtype) @ mat.T).float().mean(0)
+    return (mat @ bg.float().mean(0).to(mat.device, mat.dtype)).float()
 
 
 # 画面类查询里，截图还会靠字面“蹭”上来（搜“海边”时，文字里带“海”字的截图也会排进前面）。
@@ -41,8 +41,9 @@ def penalize_screenshots(scores, is_shot):
     n_shot = int(is_shot.sum())
     if n_shot < 5 or is_shot.numel() - n_shot < 5:
         return scores
-    shot_top = torch.topk(scores.masked_fill(~is_shot, float("-inf")), 5).values.mean()
-    photo_top = torch.topk(scores.masked_fill(is_shot, float("-inf")), 5).values.mean()
+    clean = torch.nan_to_num(scores, nan=float("-inf"), posinf=float("-inf"), neginf=float("-inf"))
+    shot_top = torch.topk(clean.masked_fill(~is_shot, float("-inf")), 5).values.mean()
+    photo_top = torch.topk(clean.masked_fill(is_shot, float("-inf")), 5).values.mean()
     if shot_top - photo_top >= TEXT_QUERY_GAP:
         return scores
     return scores - SCREENSHOT_PENALTY * is_shot.float()

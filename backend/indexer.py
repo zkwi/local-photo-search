@@ -5,10 +5,11 @@
 
 用法：python -m backend.indexer
 """
-import itertools
 import logging
 import os
+import re
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime
@@ -25,33 +26,80 @@ if register_heif():
     EXTS |= {".heic", ".heif"}
 EMBED_SIDE = 1024  # 先缩到这个尺寸再送模型，模型内部还会按 token 预算缩放
 THUMB_SIDE = 480
-CHUNK = 64  # 一次预取解码的张数
-# 编码批大小 8：实测与 32 一样快（RTX 4080S 每张约 45ms），torch 显存峰值却从 4.3GB 降到 1.8GB，小显存显卡也能建索引
+# 编码批大小：GPU 用 8（显存可控且速度快），CPU 用 2（单批持锁从十余秒降到数秒，降低边建索引边搜索的等待）
 ENCODE_BATCH = 8
+ENCODE_BATCH_CPU = 2
+PREFETCH_BATCHES = 3  # 流式预取深度（批数），控制内存峰值与首批延迟
+SKIP_DIRS = {
+    "$recycle.bin",
+    "system volume information",
+    "@eadir",
+    "#recycle",
+    "__macosx",
+    ".spotlight-v100",
+    ".fseventsd",
+}
+_EXIF_DT_RE = re.compile(
+    r"^(\d{4})[:\-](\d{2})[:\-](\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:\s?(?:[Zz]|[+-]\d{2}:?\d{2}))?$"
+)
 
 
-def walk_images(root):
-    """用 os.scandir 遍历：Windows 上目录项自带大小和修改时间，在 NAS 上比逐个 stat 快得多。"""
-    stack = [root]
+def _skip_dir(name):
+    low = name.lower()
+    return low in SKIP_DIRS or low.startswith(".trash")
+
+
+def walk_images(root, *, failed_subdirs=None):
+    """用 os.scandir 遍历：Windows 上目录项自带大小和修改时间，在 NAS 上比逐个 stat 快得多。
+    仅根目录本身不可访问时抛出 OSError；子目录/单文件出错时记录 warning 后跳过。"""
+    stack = [(root, True)]
     while stack:
-        with os.scandir(stack.pop()) as it:
-            for e in it:
+        cur, is_root = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except PermissionError as err:
+            if is_root:
+                raise
+            log.warning("跳过无权限子目录 %s：%s", cur, err)
+            continue
+        except OSError as err:
+            if is_root:
+                raise
+            log.warning("跳过无法访问的子目录 %s：%s", cur, err)
+            if failed_subdirs is not None and not isinstance(err, FileNotFoundError):
+                failed_subdirs.append(cur)
+            continue
+        for e in entries:
+            try:
                 if e.is_dir(follow_symlinks=False):
-                    stack.append(e.path)
+                    if not _skip_dir(e.name):
+                        stack.append((e.path, False))
                 elif os.path.splitext(e.name)[1].lower() in EXTS and e.is_file():
                     st = e.stat()
                     yield e.path, st.st_size, st.st_mtime_ns
+            except OSError as err:
+                log.warning("跳过无法读取的条目 %s：%s", e.path, err)
 
 
-def scan(photo_dirs):
-    """返回 (照片列表, 无法访问的目录)；读到一半出错的目录也算无法访问。"""
-    files, offline = [], []
+def _scan(photo_dirs):
+    """返回 (照片列表, 无法访问的根目录, 需保护已有索引的目录列表)。"""
+    files, offline, failed_subdirs = [], [], []
     for d in photo_dirs:
+        sub_err = []
         try:
-            files.extend(walk_images(d))
+            files.extend(walk_images(d, failed_subdirs=sub_err))
         except OSError as e:
             log.warning("照片目录无法访问 %s：%s", d, e)
             offline.append(d)
+        else:
+            failed_subdirs.extend(sub_err)
+    return files, offline, offline + failed_subdirs
+
+
+def scan(photo_dirs):
+    """返回 (照片列表, 无法访问的目录)；仅根目录本身无法访问时记为 offline。"""
+    files, offline, _ = _scan(photo_dirs)
     return files, offline
 
 
@@ -74,11 +122,36 @@ def photo_kind(path):
 
 
 def exif_time(exif):
-    raw = exif.get_ifd(0x8769).get(36867) or exif.get(306)  # DateTimeOriginal，没有就用 DateTime
-    try:
-        return datetime.strptime(str(raw).strip("\x00 "), "%Y:%m:%d %H:%M:%S").strftime("%Y-%m-%d %H:%M:%S")
-    except (TypeError, ValueError):
-        return None
+    sub = exif.get_ifd(0x8769)
+    for raw in (sub.get(36867), sub.get(36868), exif.get(306)):  # DateTimeOriginal → DateTimeDigitized → DateTime
+        if not raw:
+            continue
+        if isinstance(raw, bytes):
+            raw = raw.decode("ascii", errors="ignore")
+        m = _EXIF_DT_RE.match(str(raw).strip("\x00 "))
+        if not m:
+            continue
+        try:
+            dt = datetime(*map(int, m.groups()))
+        except ValueError:
+            continue  # 跳过 0000:00:00 00:00:00 等无效值并回退到下一个字段
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    return None
+
+
+def has_alpha(im):
+    """图片是否带透明通道（含调色板透明）。"""
+    return im.mode in ("RGBA", "LA", "PA", "RGBa", "La") or "transparency" in im.info
+
+
+def to_rgb(im, bg=(255, 255, 255)):
+    """转为 RGB；带透明通道的 PNG/WebP 先合成到浅色底，避免透明像素变纯黑。"""
+    if has_alpha(im):
+        rgba = im.convert("RGBA")
+        canvas = Image.new("RGB", rgba.size, bg)
+        canvas.paste(rgba, mask=rgba.getchannel("A"))
+        return canvas
+    return im if im.mode == "RGB" else im.convert("RGB")
 
 
 def open_image(fp):
@@ -90,8 +163,9 @@ def open_image(fp):
             w, h = h, w
         taken = exif_time(exif)
         im.draft("RGB", (EMBED_SIDE, EMBED_SIDE))  # JPEG 按 1/2~1/8 直接解码，大图快很多
-        im = ImageOps.exif_transpose(im).convert("RGB")
-    im.thumbnail((EMBED_SIDE, EMBED_SIDE))
+        im.thumbnail((EMBED_SIDE, EMBED_SIDE))  # 先缩放再转正，大图（HEIC/PNG 等）避免分配整张原图副本
+        im = ImageOps.exif_transpose(im)
+        im = to_rgb(im)
     return im, w, h, taken
 
 
@@ -109,28 +183,68 @@ def prepare(path, thumb_path, mtime_ns):
     thumb.thumbnail((THUMB_SIDE, THUMB_SIDE))
     thumb.save(thumb_path, "JPEG", quality=82)
     if taken is None:
-        taken = datetime.fromtimestamp(mtime_ns / 1e9).strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            taken = datetime.fromtimestamp(mtime_ns / 1e9).strftime("%Y-%m-%d %H:%M:%S")
+        except (OSError, OverflowError, ValueError):
+            taken = None
     return im, w, h, taken, dhash(thumb)
 
 
-def _prefetch(todo, pool, thumbs):
-    """分批解码：GPU 编码当前批时线程池已在解码下一批，内存里最多两批图。"""
+def encode_batch_size(model):
+    dev = getattr(model, "device", None)
+    if dev is not None and getattr(dev, "type", str(dev)) == "cpu":
+        return ENCODE_BATCH_CPU
+    return ENCODE_BATCH
+
+
+def _prefetch(todo, pool, thumbs, batch_size=ENCODE_BATCH, cancel=None):
+    """流式滑动预取：最多保持 PREFETCH_BATCHES 批解码任务在途，凑够一个编码批的正常图立即产出。"""
     it = iter(todo)
+    window = max(batch_size * PREFETCH_BATCHES, batch_size)
+    in_flight = deque()
 
-    def submit():
-        return [(i, pool.submit(prepare, p, thumbs / f"{i}.jpg", m)) for i, p, m in itertools.islice(it, CHUNK)]
+    def refill():
+        while len(in_flight) < window:
+            if cancel is not None and cancel.is_set():
+                break
+            nxt = next(it, None)
+            if nxt is None:
+                break
+            i, p, m = nxt
+            in_flight.append((i, pool.submit(prepare, p, thumbs / f"{i}.jpg", m)))
 
-    nxt = submit()
-    while nxt:
-        cur, nxt = nxt, submit()
-        out = []
-        for i, fut in cur:
+    def cancel_remaining():
+        while in_flight:
+            _, fut = in_flight.popleft()
+            fut.cancel()
+
+    refill()
+    ok, bad = [], []
+    try:
+        while in_flight:
+            if cancel is not None and cancel.is_set():
+                ok.clear()
+                bad.clear()
+                return
+            i, fut = in_flight.popleft()
+            refill()
             try:
-                out.append((i, fut.result()))
+                res = fut.result()
             except Exception as e:  # 坏图只记录，不中断整批
                 log.warning("跳过 id=%s：%s", i, e)
-                out.append((i, e))
-        yield out
+                bad.append((i, e))
+            else:
+                ok.append((i, res))
+            if len(ok) == batch_size:
+                yield ok, bad
+                ok, bad = [], []
+            elif len(bad) >= batch_size:
+                yield [], bad
+                bad = []
+        if (ok or bad) and not (cancel is not None and cancel.is_set()):
+            yield ok, bad
+    finally:
+        cancel_remaining()
 
 
 def thumbs_dir(cfg):
@@ -146,11 +260,11 @@ def sync_files(con, cfg):
     """
     sig = f"{cfg['model']}|image_tokens={IMAGE_TOKENS}"
     row = con.execute("SELECT value FROM meta WHERE key='signature'").fetchone()
-    if row and row[0] != sig:  # 换了模型或参数，旧向量不能混用
-        con.execute("UPDATE photos SET embedding=NULL, error=NULL")
+    if row and row[0] != sig:  # 换了模型或参数，旧向量和旧分组都不能混用
+        con.execute("UPDATE photos SET embedding=NULL, error=NULL, group_id=NULL")
     con.execute("INSERT OR REPLACE INTO meta VALUES ('signature', ?)", (sig,))
 
-    files, offline = scan(cfg["photo_dirs"])
+    files, offline, protected = _scan(cfg["photo_dirs"])
     known = {p: (i, s, m) for i, p, s, m in con.execute("SELECT id, path, size, mtime_ns FROM photos")}
     seen = set()
     for path, size, mtime in files:
@@ -163,8 +277,8 @@ def sync_files(con, cfg):
         elif old[1:] != (size, mtime):
             con.execute("UPDATE photos SET size=?, mtime_ns=?, embedding=NULL, error=NULL, group_id=NULL, dhash=NULL "
                         "WHERE id=?", (size, mtime, old[0]))
-    # 无法访问的目录里的照片不算删除，等目录恢复后照常使用
-    gone = [i for p, (i, _, _) in known.items() if p not in seen and not any(is_under(p, d) for d in offline)]
+    # 无法访问的目录（含非权限类断连子目录）里的照片不算删除，等恢复后照常使用
+    gone = [i for p, (i, _, _) in known.items() if p not in seen and not any(is_under(p, d) for d in protected)]
     con.executemany("DELETE FROM photos WHERE id=?", [(i,) for i in gone])
     con.commit()
     thumbs = thumbs_dir(cfg)
@@ -174,57 +288,79 @@ def sync_files(con, cfg):
     return {"removed": len(gone), "offline": offline, "pending": pending}
 
 
-def embed_pending(con, model, cfg, progress=None, lock=None):
-    """编码所有还没有向量的照片。lock 用于和搜索请求共用模型时串行化。"""
+def embed_pending(con, model, cfg, progress=None, lock=None, cancel=None):
+    """编码所有还没有向量的照片。lock 用于和搜索请求共用模型时串行化；cancel 置位时尽快中止。"""
     thumbs = thumbs_dir(cfg)
     todo = con.execute("SELECT id, path, mtime_ns FROM photos WHERE embedding IS NULL AND error IS NULL").fetchall()
-    total, done, failed, t0 = len(todo), 0, 0, time.perf_counter()
+    total, done, embedded, failed, t0 = len(todo), 0, 0, 0, time.perf_counter()
+    cancelled = cancel is not None and cancel.is_set()
+    if cancelled:
+        return {"embedded": 0, "failed": 0, "cancelled": True, "seconds": 0.0}
     if progress:
         progress(0, total)
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        for batch in _prefetch(todo, pool, thumbs):
-            bad = [(repr(r)[:300], i) for i, r in batch if isinstance(r, Exception)]
+    batch_size = encode_batch_size(model)
+    workers = min(8, max(2, batch_size * PREFETCH_BATCHES))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for ok, bad in _prefetch(todo, pool, thumbs, batch_size=batch_size, cancel=cancel):
             if bad:
-                con.executemany("UPDATE photos SET error=? WHERE id=?", bad)
+                con.executemany("UPDATE photos SET error=? WHERE id=?", [(repr(e)[:300], i) for i, e in bad])
                 con.commit()
                 done, failed = done + len(bad), failed + len(bad)
-            ok = [(i, r) for i, r in batch if not isinstance(r, Exception)]
-            # 解码按 64 张一批预取，编码则每 8 张写一次库、报一次进度：没有显卡时 64 张要两分钟，
-            # 整批编完才报的话进度条半天不动，搜索也要等这么久才轮到模型
-            for k in range(0, len(ok), ENCODE_BATCH):
-                part = ok[k:k + ENCODE_BATCH]
+                bad.clear()
+            if cancel is not None and cancel.is_set():
+                ok.clear()
+                cancelled = True
+                break
+            if ok:
+                images = [{"image": r[0]} for _, r in ok]
                 with lock or nullcontext():
-                    emb = model.encode([{"image": r[0]} for _, r in part], batch_size=ENCODE_BATCH,
+                    emb = model.encode(images, batch_size=batch_size,
                                        normalize_embeddings=True, show_progress_bar=False,
                                        processing_kwargs={"image": {"max_soft_tokens": IMAGE_TOKENS}})
+                del images
                 con.executemany(
                     "UPDATE photos SET width=?, height=?, taken_at=?, dhash=?, embedding=? WHERE id=?",
                     [(r[1], r[2], r[3], r[4], e.astype(np.float16).tobytes(), i)
-                     for (i, r), e in zip(part, emb, strict=True)])
+                     for (i, r), e in zip(ok, emb, strict=True)])
                 con.commit()
-                done += len(part)
+                n_ok = len(ok)
+                ok.clear()  # 立即释放图像对象引用，避免内存堆积
+                done += n_ok
+                embedded += n_ok
                 if progress:
                     progress(done, total)
-            if bad and not ok and progress:  # 整批都是坏图时也报一下
+            elif progress:  # 整批都是坏图时也报一下
                 progress(done, total)
-    return {"embedded": total - failed, "failed": failed, "seconds": round(time.perf_counter() - t0, 1)}
+            if cancel is not None and cancel.is_set():
+                cancelled = True
+                break
+    if cancel is not None and cancel.is_set():
+        cancelled = True
+    return {"embedded": embedded, "failed": failed, "cancelled": cancelled,
+            "seconds": round(time.perf_counter() - t0, 1)}
 
 
-def hash_pending(con, cfg, progress=None):
-    """给 0.1.0 建的旧索引补算 dHash：只读缩略图、不读原图，上万张也只要十几秒。返回补算的张数。"""
+def hash_pending(con, cfg, progress=None, cancel=None):
+    """给 0.1.0 建的旧索引补算 dHash：只读缩略图、不读原图，上万张也只要十几秒。返回处理的张数。"""
     thumbs = thumbs_dir(cfg)
     todo = [r[0] for r in con.execute("SELECT id FROM photos WHERE embedding IS NOT NULL AND dhash IS NULL")]
+    if not todo or (cancel is not None and cancel.is_set()):
+        return 0
 
     def one(i):
+        if cancel is not None and cancel.is_set():
+            return i, None
         try:
             with Image.open(thumbs / f"{i}.jpg") as im:
                 return i, dhash(im)
-        except OSError:  # 缩略图丢了：这张照片只是认不出副本，下次启动再试
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):  # 缩略图丢了或损坏
             return i, None
 
     done = 0
     with ThreadPoolExecutor(max_workers=8) as pool:
         for start in range(0, len(todo), 500):
+            if cancel is not None and cancel.is_set():
+                break
             chunk = todo[start:start + 500]
             con.executemany("UPDATE photos SET dhash=? WHERE id=?",
                             [(h, i) for i, h in pool.map(one, chunk) if h is not None])
@@ -232,7 +368,7 @@ def hash_pending(con, cfg, progress=None):
             done += len(chunk)
             if progress:
                 progress(done, len(todo))
-    return len(todo)
+    return done
 
 
 def needs_regroup(con):
@@ -242,7 +378,7 @@ def needs_regroup(con):
 def timestamp(taken_at):
     try:
         return datetime.strptime(taken_at, "%Y-%m-%d %H:%M:%S").timestamp()
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OSError, OverflowError):
         return None
 
 
