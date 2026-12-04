@@ -1,14 +1,20 @@
 // 界面文案与搜索词里时间说法的解析。运行：在 app 目录下 npm test（只用 Node 自带的测试工具，不需要安装依赖）
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import vm from "node:vm";
 
 const read = (f) => readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8");
+// 动态扫描所有语言文件（优先加载 en.js 作为兜底），新增语言无需改测试即可自动校验
+const LOCALE_FILES = readdirSync(new URL("../src/locales/", import.meta.url))
+  .filter((f) => f.endsWith(".js"))
+  .sort((a, b) => (a === "en.js" ? -1 : b === "en.js" ? 1 : a.localeCompare(b)))
+  .map((f) => `locales/${f}`);
+
 // 页面里的普通脚本（不是模块）：按 index.html 的顺序放进独立上下文执行，再取出要测的函数；navigator 决定界面语言
 function load(lang) {
   const ctx = vm.createContext({ navigator: { languages: [lang] } });
-  for (const f of ["locales/en.js", "locales/zh-CN.js", "i18n.js", "time.js"]) vm.runInContext(read(f), ctx, { filename: f });
+  for (const f of [...LOCALE_FILES, "i18n.js", "time.js"]) vm.runInContext(read(f), ctx, { filename: f });
   return vm.runInContext("({ parseTime, lastDays, t, LANG, LOCALES })", ctx);
 }
 
@@ -38,6 +44,18 @@ test("各语言文案的键名和参数与英文一致", () => {
       if (key === "viewer.dimensions_value") continue; // 中文写“万像素”，英文写 MP，参数本来就不同
       assert.deepEqual(placeholders(table[key]), placeholders(LOCALES.en[key]), `${lang} ${key}`);
     }
+  }
+});
+
+test("所有语言文件都已在 index.html 引入", () => {
+  assert.ok(LOCALE_FILES.length >= 2);
+  const html = read("index.html");
+  const scripts = [...html.matchAll(/<script\s+src="(locales\/[^"]+\.js)"/g)].map((m) => m[1]);
+  assert.deepEqual([...scripts].sort(), [...LOCALE_FILES].sort());
+  const i18nPos = html.indexOf('<script src="i18n.js">');
+  assert.ok(i18nPos > 0);
+  for (const f of LOCALE_FILES) {
+    assert.ok(html.indexOf(`<script src="${f}">`) < i18nPos, `${f} 必须在 i18n.js 之前加载`);
   }
 });
 

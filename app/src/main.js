@@ -78,6 +78,9 @@ function showSetup(progress) {
       Object.assign(document.createElement("p"), { className: "setup-line" }),
     );
     $("#grid").replaceChildren(card);
+    tileEls = [];
+    rendered = 0;
+    lastGroup = null;
     $("#summary").replaceChildren();
   }
   const secs = Math.round((Date.now() - setupStarted) / 1000);
@@ -94,13 +97,14 @@ function thumbUrl(id) {
   return tauri.core.convertFileSrc(`${app.thumbs}${sep}${id}.jpg`);
 }
 
-async function getJSON(path, params = {}) {
+async function getJSON(path, params = {}, signal) {
   const url = new URL(app.api + path);
   for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
   let res;
   try {
-    res = await fetch(url);
-  } catch {
+    res = await fetch(url, signal ? { signal } : undefined);
+  } catch (e) {
+    if (e?.name === "AbortError") throw e;
     backendDown({ code: "unreachable" });
     throw new Error(t("backend.unreachable"));
   }
@@ -127,30 +131,43 @@ function warningText(w) {
 }
 
 function setStatus(state, text, title = "") {
-  $("#status").dataset.state = state;
-  $("#status").title = title;
+  const el = $("#status");
+  el.dataset.state = state;
+  el.title = title && title !== text ? `${text}\n${title}` : (title || text);
   $("#status-text").textContent = text;
 }
 
 let polling = false;
 let pollUntil = 0; // 刚发起扫描时后台任务可能还没登记，至少再观察这么久
+let pollTimer = null;
+let pollEpoch = 0;
+
+function stopPolling() {
+  pollEpoch++;
+  clearTimeout(pollTimer);
+  pollTimer = null;
+  polling = false;
+  pollUntil = 0;
+}
 
 function startPolling(minMs = 0) {
   pollUntil = Math.max(pollUntil, Date.now() + minMs);
   if (!polling) {
     polling = true;
-    pollStatus();
+    pollStatus(++pollEpoch);
   }
 }
 
-async function pollStatus() {
+async function pollStatus(epoch) {
+  pollTimer = null;
   let s;
   try {
     s = await getJSON("/api/status");
   } catch {
-    polling = false; // 后台服务不在了：横幅里可以重启，重启后会重新开始轮询
+    if (epoch === pollEpoch) polling = false; // 后台服务不在了：横幅里可以重启，重启后会重新开始轮询
     return;
   }
+  if (epoch !== pollEpoch) return;
   const prev = app.status;
   app.status = s;
   if (s.phase === "error") {
@@ -182,12 +199,18 @@ async function pollStatus() {
   const finished = prev?.task && !s.task;
   if ((grew || finished) && app.view?.mode === "recent" && !app.stack.length) {
     if (app.view.results.length < PAGE || (finished && window.scrollY < 200)) reloadView();
-    else if (grew) $("#refresh-note").hidden = false;
+    else if (grew) {
+      $("#refresh-note").textContent = s.count > prev.count ? t("toolbar.refresh_note") : t("toolbar.refresh_updated");
+      $("#refresh-note").hidden = false;
+    }
+  } else if (finished && app.view?.mode === "dups") {
+    $("#refresh-note").textContent = t("toolbar.refresh_updated");
+    $("#refresh-note").hidden = false;
   }
   if (prev?.task && !s.task && settings.open) renderLibrary();
   refreshWelcome();
   const busy = s.phase !== "ready" || s.task || Date.now() < pollUntil;
-  if (s.phase !== "error" && busy) setTimeout(pollStatus, 800);
+  if (s.phase !== "error" && busy) pollTimer = setTimeout(() => pollStatus(epoch), 800);
   else polling = false;
 }
 
@@ -210,6 +233,7 @@ function backendErrorText(e) {
 function backendDown(err) {
   if (app.backendDown) return;
   app.backendDown = true;
+  stopPolling();
   const reason = backendErrorText(err);
   const started = Boolean(app.status); // 连上过：已加载的缩略图还能看
   // 顶栏只放简短状态，完整原因在横幅里
@@ -219,6 +243,8 @@ function backendDown(err) {
 }
 
 async function restartBackend() {
+  stopPolling();
+  setupStarted = 0;
   $("#banner-action").disabled = true;
   $("#banner-text").textContent = t("banner.restarting");
   try {
@@ -236,7 +262,21 @@ async function restartBackend() {
   startPolling();
 }
 
+let pageSeq = 0;
+let pageCtrl = null;
+
+function cancelPageLoad() {
+  pageSeq++;
+  if (pageCtrl) {
+    pageCtrl.abort();
+    pageCtrl = null;
+  }
+  if (app.view) app.view.loading = false;
+}
+
 function openView(spec, push = true) {
+  cancelImageSearch();
+  cancelPageLoad();
   $("#refresh-note").hidden = true;
   clearSelection();
   if (push && app.view) {
@@ -250,6 +290,8 @@ function openView(spec, push = true) {
 
 function goHome() {
   app.stack = [];
+  app.time = null;
+  syncTimeButton();
   openView({ mode: "recent", label: t("summary.all"), path: "/api/recent" }, false);
 }
 
@@ -259,7 +301,9 @@ function reloadView() {
 }
 
 function back() {
-  if (!app.stack.length || viewer.open || settings.open) return;
+  if (!app.stack.length || viewer.open || settings.open || help.open) return;
+  cancelImageSearch();
+  cancelPageLoad();
   clearSelection();
   app.view = app.stack.pop();
   app.view.loading = false;
@@ -276,6 +320,7 @@ function back() {
 }
 
 function requestView(spec) {
+  cancelImageSearch();
   if (app.status?.searchable) {
     openView(spec);
   } else {
@@ -284,9 +329,23 @@ function requestView(spec) {
   }
 }
 
+function exitSearchIfEmpty() {
+  hideSuggest();
+  if (app.pending?.mode === "search") {
+    app.pending = null;
+    if (app.view?.mode !== "search") {
+      updateToolbar();
+      return;
+    }
+  }
+  if (app.view?.mode === "search") {
+    openView({ mode: "recent", label: t("summary.all"), path: "/api/recent" });
+  }
+}
+
 function submitQuery(raw) {
   const text = raw.trim();
-  if (!text) return;
+  if (!text) return exitSearchIfEmpty();
   hideSuggest();
   remember(text);
   // 搜索词里的时间说法拆出来当作时间筛选，剩下的才是画面描述
@@ -354,37 +413,65 @@ function searchByImage(source) {
 }
 
 let imageSeq = 0; // 连着拖入几张图时只认最后一张，先发的上传晚回来也不覆盖
+let imageCtrl = null;
+let imageToastShown = false;
+
+function cancelImageSearch() {
+  imageSeq++;
+  if (imageCtrl) {
+    imageCtrl.abort();
+    imageCtrl = null;
+  }
+  if (imageToastShown) {
+    imageToastShown = false;
+    hideToast();
+  }
+}
 
 async function runImageSearch(spec) {
   const seq = ++imageSeq;
-  let slow = false;
+  if (imageCtrl) imageCtrl.abort();
+  const ctrl = new AbortController();
+  imageCtrl = ctrl;
   const timer = setTimeout(() => { // 一般 0.1 秒左右就好，慢的时候才提示
-    slow = true;
+    if (seq !== imageSeq) return;
     toast(t("image.reading"), { sticky: true });
+    imageToastShown = true;
   }, 400);
   try {
-    spec.image = await postImage(spec.source);
+    spec.image = await postImage(spec.source, ctrl.signal);
   } catch (e) {
     clearTimeout(timer);
-    if (seq !== imageSeq) return;
+    if (seq !== imageSeq || e?.name === "AbortError") return;
+    imageCtrl = null;
+    imageToastShown = false;
     toast(t("image.failed", { error: e.message }));
     updateToolbar();
     return;
   }
   clearTimeout(timer);
   if (seq !== imageSeq) return;
-  if (slow) hideToast();
+  imageCtrl = null;
+  if (imageToastShown) {
+    imageToastShown = false;
+    hideToast();
+  }
   $("#q").value = "";
   openView({ ...spec, path: `/api/image-search/${spec.image.qid}` });
 }
 
-async function postImage(source) {
+async function postImage(source, signal) {
   let res;
   try {
-    res = await fetch(`${app.api}/api/image-query`, source.path
-      ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: source.path }) }
-      : { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: source.blob });
-  } catch {
+    res = await fetch(`${app.api}/api/image-query`, {
+      method: "POST",
+      ...(source.path
+        ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: source.path }) }
+        : { headers: { "Content-Type": "application/octet-stream" }, body: source.blob }),
+      ...(signal ? { signal } : {}),
+    });
+  } catch (e) {
+    if (e?.name === "AbortError") throw e;
     throw new Error(t("err.unreachable"));
   }
   return readJSON(res);
@@ -413,22 +500,46 @@ function hideDrop() {
   if (drop.matches(":popover-open")) drop.hidePopover();
 }
 
+function normDir(p) {
+  const trimmed = p.replace(/[\\/]+$/, "");
+  return trimmed.includes("\\") || /^[a-zA-Z]:/.test(trimmed) ? trimmed.toLowerCase() : trimmed;
+}
+
 /* 拖进来的不是图片：其中的文件夹问一下要不要加进图库（是不是文件夹要后台判断，界面里看不到） */
 async function addDroppedFolders(paths) {
   let found;
+  let current;
   try {
-    found = (await sendJSON("POST", "/api/folders", { paths })).folders;
+    [{ folders: found }, { dirs: current }] = await Promise.all([
+      sendJSON("POST", "/api/folders", { paths }),
+      getJSON("/api/library"),
+    ]);
   } catch (e) {
     toast(t("toast.action_failed", { error: e.message }));
     return;
   }
   if (!found.length) return toast(t("image.not_image_or_folder"));
-  const ok = await tauri.dialog.ask(t("settings.add_dropped", { n: found.length, paths: found.join("\n") }), {
+  const existing = new Set(current.map((d) => normDir(d.path)));
+  const seen = new Set();
+  const added = found.filter((f) => {
+    const key = normDir(f);
+    if (existing.has(key) || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  if (!added.length) return toast(t("settings.folder_already_added"));
+  const ok = await tauri.dialog.ask(t("settings.add_dropped", { n: added.length, paths: added.join("\n") }), {
     title: t("settings.add_folder_title"), kind: "info", okLabel: t("settings.add_folder_ok"), cancelLabel: t("common.cancel"),
   });
   if (!ok) return;
-  const current = (await getJSON("/api/library")).dirs.map((d) => d.path); // 每次都重新取，免得用旧列表覆盖掉别的改动
-  setDirs([...current, ...found.filter((f) => !current.includes(f))]);
+  try {
+    const latest = (await getJSON("/api/library")).dirs.map((d) => d.path); // 每次都重新取，免得用旧列表覆盖掉别的改动
+    const latestSet = new Set(latest.map(normDir));
+    const toAdd = added.filter((f) => !latestSet.has(normDir(f)));
+    if (toAdd.length) setDirs([...latest, ...toAdd]);
+  } catch (e) {
+    toast(t("toast.action_failed", { error: e.message }));
+  }
 }
 
 function setupImageDrop() {
@@ -605,10 +716,31 @@ function suggestRow(text, removable) {
   return b;
 }
 
+/* 不支持 CSS Anchor Positioning 的浏览器兜底定位弹出菜单，防止窄窗裁切 */
+const SUPPORTS_ANCHOR = typeof CSS !== "undefined" && Boolean(CSS.supports?.("position-anchor", "--a"));
+
+function positionPopover(menu, anchor, alignRight = false) {
+  if (SUPPORTS_ANCHOR) return;
+  const r = anchor.getBoundingClientRect();
+  const w = menu.offsetWidth || 210;
+  const h = menu.offsetHeight || 200;
+  let left = alignRight ? r.right - w : r.left;
+  if (left < 4) left = r.left;
+  left = Math.max(4, Math.min(left, innerWidth - w - 4));
+  let top = r.bottom + 6;
+  if (top + h > innerHeight - 4 && r.top - 6 - h >= 4) top = r.top - 6 - h;
+  menu.style.left = `${left}px`;
+  menu.style.top = `${Math.max(4, top)}px`;
+  menu.style.right = "auto";
+  menu.style.marginTop = "0";
+}
+
 function renderSuggest() {
   const q = $("#q").value.trim();
-  const history = loadHistory().filter((h) => !q || h.includes(q)).slice(0, 8);
-  const examples = EXAMPLES.filter((e) => !history.includes(e) && (!q || e.includes(q))).slice(0, 5);
+  const qLow = q.toLowerCase();
+  const history = loadHistory().filter((h) => !qLow || h.toLowerCase().includes(qLow)).slice(0, 8);
+  const histSet = new Set(history.map((h) => h.toLowerCase()));
+  const examples = EXAMPLES.filter((e) => !histSet.has(e.toLowerCase()) && (!qLow || e.toLowerCase().includes(qLow))).slice(0, 5);
   const parsed = q ? parseTime(q) : null;
   popRows = [];
   popIndex = -1;
@@ -631,6 +763,10 @@ function renderSuggest() {
   if (!nodes.length) return hideSuggest();
   pop.replaceChildren(...nodes);
   if (!pop.matches(":popover-open")) pop.showPopover();
+  if (!SUPPORTS_ANCHOR) {
+    pop.style.width = `${$("#search-form").getBoundingClientRect().width}px`;
+    positionPopover(pop, $("#search-form"), false);
+  }
 }
 
 function moveSuggest(delta) {
@@ -643,6 +779,10 @@ function moveSuggest(delta) {
 async function loadPage(reset = false) {
   const v = app.view;
   if (!v || v.loading || (!reset && !v.hasMore)) return;
+  const seq = ++pageSeq;
+  if (pageCtrl) pageCtrl.abort();
+  const ctrl = new AbortController();
+  pageCtrl = ctrl;
   v.loading = true;
   if (reset) $("#grid").classList.add("stale"); // 旧结果先变淡，新结果到了再替换，避免闪白
   updateToolbar();
@@ -653,15 +793,15 @@ async function loadPage(reset = false) {
     if (v.mode === "dups") params.cat = v.cat;
     let data;
     try {
-      data = await getJSON(v.path, params);
+      data = await getJSON(v.path, params, ctrl.signal);
     } catch (e) {
       // 以图搜图的查询编号过期了（后台服务重启过，或之后又搜了很多张图）：重新上传同一张图再查
       if (e.code !== "query_expired" || !v.source) throw e;
-      v.image = await postImage(v.source);
+      v.image = await postImage(v.source, ctrl.signal);
       v.path = `/api/image-search/${v.image.qid}`;
-      data = await getJSON(v.path, params);
+      data = await getJSON(v.path, params, ctrl.signal);
     }
-    if (app.view !== v) return;
+    if (seq !== pageSeq || app.view !== v) return;
     v.results.push(...data.results);
     v.hasMore = data.has_more;
     v.total = data.total ?? v.total;
@@ -669,14 +809,17 @@ async function loadPage(reset = false) {
     v.tookMs = data.took_ms ?? v.tookMs;
     if (v.mode === "dups") Object.assign(v, { groups: data.groups, extra: data.extra, counts: data.counts });
   } catch (e) {
-    if (app.view !== v) return;
+    if (seq !== pageSeq || app.view !== v || e?.name === "AbortError") return;
     v.hasMore = false;
     v.error = e.message;
     if (v.results.length) toast(t("toast.load_failed", { error: e.message }));
   } finally {
-    v.loading = false;
+    if (seq === pageSeq) {
+      v.loading = false;
+      pageCtrl = null;
+    }
   }
-  if (app.view !== v) return;
+  if (seq !== pageSeq || app.view !== v) return;
   render(reset);
   if (reset) {
     $("#grid").classList.remove("stale");
@@ -694,6 +837,7 @@ function maybeLoadMore() {
 
 let rendered = 0;
 let lastGroup = null;
+let tileEls = [];
 
 function monthOf(taken) {
   return taken ? fmtMonth(Number(taken.slice(0, 4)), Number(taken.slice(5, 7))) : t("grid.unknown_date");
@@ -754,20 +898,29 @@ function makeTile(r, i) {
     const badge = document.createElement("span");
     badge.className = "badge";
     badge.title = t("grid.burst_title", { n: r.count });
-    badge.innerHTML = STACK_ICON;
-    badge.append(String(r.count));
+    badge.append(STACK_SVG.cloneNode(true), String(r.count));
     tile.append(badge);
   }
   const similar = Object.assign(document.createElement("span"), { className: "similar-btn", title: t("grid.find_similar") });
-  similar.innerHTML = SIMILAR_ICON;
+  similar.append(SIMILAR_SVG.cloneNode(true));
   tile.append(similar);
   return tile;
 }
 
-const STACK_ICON = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">'
-  + '<rect x="2" y="5" width="9" height="9" rx="1.5"/><path d="M5 2.5h7a1.5 1.5 0 0 1 1.5 1.5v7"/></svg>';
-const SIMILAR_ICON = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">'
-  + '<circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3.5 3.5"/></svg>';
+function makeSvgIcon(markup) {
+  const tpl = document.createElement("template");
+  tpl.innerHTML = markup;
+  return tpl.content.firstElementChild;
+}
+
+const STACK_SVG = makeSvgIcon(
+  '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">'
+  + '<rect x="2" y="5" width="9" height="9" rx="1.5"/><path d="M5 2.5h7a1.5 1.5 0 0 1 1.5 1.5v7"/></svg>',
+);
+const SIMILAR_SVG = makeSvgIcon(
+  '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">'
+  + '<circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3.5 3.5"/></svg>',
+);
 
 /* 重复照片页每组的标题：类别 · 张数 · 日期 · 可腾出的空间，有多余副本时可一键选中 */
 function dupHead(r) {
@@ -803,6 +956,7 @@ function render(reset) {
     grid.replaceChildren();
     rendered = 0;
     lastGroup = null;
+    tileEls = [];
   }
   const frag = document.createDocumentFragment();
   for (; rendered < v.results.length; rendered++) {
@@ -827,25 +981,42 @@ function render(reset) {
     } else if (v.mode === "dups" && r.dup?.head) {
       frag.append(dupHead(r));
     }
-    frag.append(makeTile(r, rendered));
+    const tile = makeTile(r, rendered);
+    tileEls[rendered] = tile;
+    frag.append(tile);
   }
   grid.append(frag);
   grid.querySelector(".message, .welcome")?.remove();
-  if (!v.results.length && v.mode === "recent" && v.total === 0 && v.kind === "all") {
+  if (!v.results.length && v.mode === "recent" && v.total === 0 && v.kind === "all" && !v.time) {
     grid.append(welcomeCard());
   } else if (!v.results.length && v.mode === "dups" && !v.error) {
     const box = Object.assign(document.createElement("div"), { className: "welcome" });
     box.append(Object.assign(document.createElement("h2"), { textContent: t("grid.no_dups") }),
       Object.assign(document.createElement("p"), { textContent: t("grid.no_dups_hint") }));
+    if (v.time) {
+      const clear = Object.assign(document.createElement("button"), { type: "button", className: "btn", textContent: t("toolbar.time_clear") });
+      clear.addEventListener("click", () => setTime(null));
+      box.append(clear);
+    }
     grid.append(box);
   } else if (!v.results.length) {
-    const p = document.createElement("p");
-    p.className = "message";
-    p.textContent = v.error ? t("grid.error", { error: v.error }) : t("grid.no_results");
-    grid.append(p);
+    if (!v.error && v.time) {
+      const box = Object.assign(document.createElement("div"), { className: "message" });
+      box.append(Object.assign(document.createElement("p"), { textContent: t("grid.no_results_time", { label: v.time.label }) }));
+      const clear = Object.assign(document.createElement("button"), { type: "button", className: "btn", textContent: t("toolbar.time_clear") });
+      clear.addEventListener("click", () => setTime(null));
+      box.append(clear);
+      grid.append(box);
+    } else {
+      const p = document.createElement("p");
+      p.className = "message";
+      p.textContent = v.error ? t("grid.error", { error: v.error }) : t("grid.no_results");
+      grid.append(p);
+    }
   }
   updateToolbar();
   setSentinel();
+  if (viewer.open) updateViewerNav();
 }
 
 /* 图库还是空的：引导添加照片文件夹；正在建索引时改为显示进度（第一批照片 20 秒左右就会出现） */
@@ -878,7 +1049,7 @@ function welcomeCard() {
 /* 后台进度变了：首页的空图库卡片跟着换（开始建索引时不再提示“添加文件夹”），进度文字原地更新 */
 function refreshWelcome() {
   const card = $("#grid > .welcome:not(.setup)");
-  if (!card || app.view?.mode !== "recent" || app.view.results.length) return;
+  if (!card || app.view?.mode !== "recent" || app.view.results.length || app.view.time || app.view.kind !== "all") return;
   const fresh = welcomeCard();
   if (card.dataset.state !== fresh.dataset.state) card.replaceWith(fresh);
   else if (fresh.dataset.state === "indexing") card.querySelector(".setup-line").textContent = fresh.querySelector(".setup-line").textContent;
@@ -938,17 +1109,29 @@ function syncDupBar(v) {
 }
 
 /* 选中全部完全相同的多余副本：先把剩下几页都取回来，再选 */
+let selectingIdentical = false;
+
 async function selectAllIdentical() {
+  if (selectingIdentical) return;
   const v = app.view;
-  while (app.view === v && (v.hasMore || v.loading)) {
-    if (v.loading) await sleep(50); // loadPage 遇到正在加载会直接返回，不能空转等
-    else await loadPage();
+  if (!v || v.mode !== "dups") return;
+  const btn = $("#dup-select-all");
+  selectingIdentical = true;
+  btn.disabled = true;
+  try {
+    while (app.view === v && (v.hasMore || v.loading)) {
+      if (v.loading) await sleep(50); // loadPage 遇到正在加载会直接返回，不能空转等
+      else await loadPage();
+    }
+    if (app.view !== v) return;
+    v.results.forEach((r, i) => {
+      if (r.dup?.role === "identical") setSelected(i, true);
+    });
+    updateSelbar();
+  } finally {
+    selectingIdentical = false;
+    btn.disabled = false;
   }
-  if (app.view !== v) return;
-  v.results.forEach((r, i) => {
-    if (r.dup?.role === "identical") setSelected(i, true);
-  });
-  updateSelbar();
 }
 
 function syncKindButtons() {
@@ -960,11 +1143,28 @@ function syncKindButtons() {
 const viewer = $("#viewer");
 const stage = $("#stage");
 const vImg = $("#v-img");
-let zoom = null; // 放大状态 {fx, fy}：点击位置占图片宽高的比例
+let zoom = null; // 放大状态 {fx, fy, fitW}：点击位置占图片宽高的比例，以及未放大时的显示宽度
 let drag = null;
+let fullSrc = null; // 当前预览图对应的原分辨率预览 URL（加载完成后记录，供退出放大时替换模糊缩略图）
+let imgLoadedFull = false;
+let infoCtrl = null;
+let groupCtrl = null;
+let preloadTimer = null;
 
 const previewUrl = (r) => `${app.api}/photo/${r.id}`;
 const photoAt = (i) => app.view?.results[i];
+
+function schedulePreload(r) {
+  clearTimeout(preloadTimer);
+  preloadTimer = setTimeout(() => {
+    if (!viewer.open || app.shown !== r) return;
+    // 停在同一张片刻后再预载前后两张，快速连按方向键时不堵连接队列
+    for (const j of [app.current + 1, app.current - 1]) {
+      const neighbor = photoAt(j);
+      if (neighbor && !neighbor.gone) new Image().src = previewUrl(neighbor);
+    }
+  }, 200);
+}
 
 function formatTime(taken) {
   if (!taken) return t("viewer.unknown");
@@ -991,17 +1191,23 @@ function openViewer(i) {
 
 /* 在预览里显示一张照片：列表中的当前项，或它所在连拍组里的另一张 */
 function showPhoto(r) {
+  clearTimeout(preloadTimer);
   app.shown = r;
+  fullSrc = null;
+  imgLoadedFull = false;
   setZoom(null);
   $("#v-note").hidden = true;
   vImg.src = thumbUrl(r.id); // 先放缩略图，预览图到了再替换
   vImg.alt = r.name;
   const full = new Image();
   full.onload = () => {
-    if (app.shown !== r || zoom) return;
-    vImg.src = full.src;
-    // 预先加载列表里前后两张，连续翻看时不用等
-    for (const j of [app.current + 1, app.current - 1]) if (photoAt(j)) new Image().src = previewUrl(photoAt(j));
+    if (app.shown !== r) return;
+    fullSrc = full.src;
+    if (!zoom) {
+      vImg.src = full.src;
+      imgLoadedFull = true;
+    }
+    schedulePreload(r);
   };
   full.onerror = () => {
     if (app.shown === r) showNote(t("viewer.original_missing"));
@@ -1011,13 +1217,19 @@ function showPhoto(r) {
 }
 
 function renderStrip(r) {
+  if (groupCtrl) {
+    groupCtrl.abort();
+    groupCtrl = null;
+  }
   const show = r.count > 1 && app.view.mode !== "dups"; // 重复照片页里整组已经平铺在列表中
   $("#v-group").hidden = !show;
   $("#v-strip").replaceChildren();
   if (!show) return;
   $("#v-group-label").textContent = t("viewer.burst_label", { n: r.count });
   const i = app.current;
-  getJSON(`/api/group/${r.id}`)
+  const ctrl = new AbortController();
+  groupCtrl = ctrl;
+  getJSON(`/api/group/${r.id}`, {}, ctrl.signal)
     .then((d) => {
       if (app.current !== i) return;
       $("#v-strip").replaceChildren(...d.results.map((m) => {
@@ -1045,11 +1257,42 @@ function markStrip() {
   for (const b of $$("#v-strip .strip-item")) b.classList.toggle("active", Number(b.dataset.id) === app.shown.id);
 }
 
-function fillInfo(r) {
+function updateViewerNav() {
   const v = app.view;
   const i = app.current;
+  if (!v || i < 0) return;
   const total = v.total ?? `${v.results.length}${v.hasMore ? "+" : ""}`;
   $("#v-counter").textContent = `${i + 1} / ${total}`;
+  $("#v-prev").disabled = i <= 0;
+  $("#v-next").disabled = i >= v.results.length - 1;
+}
+
+function syncViewerSelect() {
+  const btn = $("#v-select");
+  const r = photoAt(app.current);
+  if (!r || r.gone) {
+    btn.hidden = true;
+    return;
+  }
+  btn.hidden = false;
+  const on = app.selected.has(app.current);
+  btn.classList.toggle("on", on);
+  btn.setAttribute("aria-pressed", String(on));
+  btn.title = on ? t("viewer.deselect_title") : t("viewer.select_title");
+  btn.setAttribute("aria-label", on ? t("viewer.deselect") : t("viewer.select"));
+}
+
+function toggleViewerSelect() {
+  const r = photoAt(app.current);
+  if (!r || r.gone) return;
+  toggleSelect(app.current);
+  syncViewerSelect();
+}
+
+function fillInfo(r) {
+  const v = app.view;
+  updateViewerNav();
+  syncViewerSelect();
   $("#v-name").textContent = r.name;
   $("#v-time").textContent = formatTime(r.taken_at);
   $("#v-day").hidden = !r.taken_at;
@@ -1068,15 +1311,20 @@ function fillInfo(r) {
   $("#v-role-label").hidden = $("#v-role").hidden = !role;
   if (role) $("#v-role").textContent = t(`viewer.dup_${role}`);
   $("#v-path").textContent = r.path;
-  $("#v-prev").disabled = i <= 0;
-  $("#v-next").disabled = i >= v.results.length - 1;
-  getJSON(`/api/info/${r.id}`)
+  if (infoCtrl) infoCtrl.abort();
+  const ctrl = new AbortController();
+  infoCtrl = ctrl;
+  getJSON(`/api/info/${r.id}`, {}, ctrl.signal)
     .then((d) => {
       if (app.shown !== r) return;
       $("#v-bytes").textContent = d.bytes ? formatBytes(d.bytes) : t("viewer.unknown");
       $("#v-camera").textContent = d.camera || t("viewer.unknown");
     })
-    .catch(() => {});
+    .catch((e) => {
+      if (e?.name === "AbortError" || app.shown !== r) return;
+      $("#v-bytes").textContent = r.bytes ? formatBytes(r.bytes) : t("viewer.unknown");
+      $("#v-camera").textContent = t("viewer.unknown");
+    });
 }
 
 function showNote(text) {
@@ -1103,46 +1351,107 @@ function setGridSize(i) {
   maybeLoadMore();
 }
 
+/* 计算 object-fit: contain 下图片的实际绘制区域以及坐标 (x, y) 是否落在画面内 */
+function imagePoint(box, nw, nh, x, y) {
+  if (!nw || !nh || !box.width || !box.height) return null;
+  const scale = Math.min(box.width / nw, box.height / nh);
+  const w = nw * scale;
+  const h = nh * scale;
+  const left = box.left + (box.width - w) / 2;
+  const top = box.top + (box.height - h) / 2;
+  const inside = x >= left && x <= left + w && y >= top && y <= top + h;
+  return {
+    inside,
+    fitW: w,
+    fx: Math.min(1, Math.max(0, (x - left) / w)),
+    fy: Math.min(1, Math.max(0, (y - top) / h)),
+  };
+}
+
 function setZoom(z) {
   zoom = z;
+  drag = null;
+  stage.classList.remove("dragging");
   stage.classList.toggle("zoomed", Boolean(z));
-  if (!z) return;
+  vImg.style.cursor = "";
+  if (!z) {
+    vImg.style.width = "";
+    vImg.style.height = "";
+    if (!imgLoadedFull && fullSrc && app.shown) {
+      vImg.src = fullSrc;
+      imgLoadedFull = true;
+    }
+    return;
+  }
   const r = app.shown;
+  if (!r || !vImg.naturalWidth || !vImg.naturalHeight) return setZoom(null);
   const center = () => {
-    stage.scrollLeft = z.fx * vImg.width - stage.clientWidth / 2;
-    stage.scrollTop = z.fy * vImg.height - stage.clientHeight / 2;
+    if (zoom !== z || app.shown !== r) return;
+    const nw = vImg.naturalWidth;
+    const nh = vImg.naturalHeight;
+    if (!nw || !nh) return;
+    // 放大到原图像素；若原图本身小于未放大显示尺寸（或原图到达前仍是缩略图），至少放大到未放大尺寸的 1.5 倍，免得反缩小
+    const scale = Math.max(1, z.fitW ? (z.fitW * 1.5) / nw : 1);
+    const w = Math.round(nw * scale);
+    const h = Math.round(nh * scale);
+    vImg.style.width = `${w}px`;
+    vImg.style.height = `${h}px`;
+    stage.scrollLeft = Math.max(0, z.fx * w - stage.clientWidth / 2);
+    stage.scrollTop = Math.max(0, z.fy * h - stage.clientHeight / 2);
   };
   center();
   // 放大时换成原始分辨率（最长边不超过 8192）
   const big = new Image();
   big.onload = () => {
-    if (zoom !== z || app.shown !== r) return;
+    if (app.shown !== r) return;
+    if (zoom !== z) {
+      if (!imgLoadedFull) {
+        fullSrc = big.src;
+        vImg.src = big.src;
+        imgLoadedFull = true;
+      }
+      return;
+    }
     vImg.src = big.src;
+    imgLoadedFull = true;
     vImg.decode().then(center).catch(center);
+  };
+  big.onerror = () => {
+    if (zoom === z && app.shown === r) {
+      setZoom(null);
+      showNote(t("viewer.original_missing"));
+    }
   };
   big.src = `${previewUrl(r)}?max_side=8192`;
 }
 
 /* 以 (x, y) 处为中心放大到原图像素 */
 function zoomAt(x, y) {
-  // object-fit: contain 时图片实际显示区域比元素小，按实际区域换算点击位置
-  const box = vImg.getBoundingClientRect();
-  const scale = Math.min(box.width / vImg.naturalWidth, box.height / vImg.naturalHeight);
-  const w = vImg.naturalWidth * scale;
-  const h = vImg.naturalHeight * scale;
-  const fx = (x - box.left - (box.width - w) / 2) / w;
-  const fy = (y - box.top - (box.height - h) / 2) / h;
-  setZoom({ fx: Math.min(1, Math.max(0, fx)), fy: Math.min(1, Math.max(0, fy)) });
+  const hit = imagePoint(vImg.getBoundingClientRect(), vImg.naturalWidth, vImg.naturalHeight, x, y);
+  if (hit) setZoom({ fx: hit.fx, fy: hit.fy, fitW: hit.fitW });
 }
 
+function onScrollbar(el, e) {
+  const rect = el.getBoundingClientRect();
+  return e.clientX >= rect.left + el.clientWidth || e.clientY >= rect.top + el.clientHeight;
+}
+
+vImg.addEventListener("pointermove", (e) => {
+  if (zoom) return;
+  const hit = imagePoint(vImg.getBoundingClientRect(), vImg.naturalWidth, vImg.naturalHeight, e.clientX, e.clientY);
+  vImg.style.cursor = hit?.inside ? "zoom-in" : "default";
+});
 vImg.addEventListener("click", (e) => {
-  if (drag?.moved) return;
-  if (zoom) setZoom(null);
-  else zoomAt(e.clientX, e.clientY);
+  if (zoom || drag?.moved) return;
+  e.stopPropagation();
+  const hit = imagePoint(vImg.getBoundingClientRect(), vImg.naturalWidth, vImg.naturalHeight, e.clientX, e.clientY);
+  if (!hit) return;
+  if (!hit.inside) viewer.close(); // 点图片实际绘制区外的黑边关闭预览
+  else setZoom({ fx: hit.fx, fy: hit.fy, fitW: hit.fitW });
 });
 
 stage.addEventListener("pointerdown", (e) => {
-  if (!zoom || e.button !== 0) return;
+  if (!zoom || e.button !== 0 || onScrollbar(stage, e)) return;
   drag = { x: e.clientX, y: e.clientY, left: stage.scrollLeft, top: stage.scrollTop, moved: false };
   stage.setPointerCapture(e.pointerId);
   stage.classList.add("dragging");
@@ -1155,12 +1464,25 @@ stage.addEventListener("pointermove", (e) => {
   stage.scrollLeft = drag.left - dx;
   stage.scrollTop = drag.top - dy;
 });
-stage.addEventListener("pointerup", () => {
+stage.addEventListener("pointerup", (e) => {
+  if (stage.hasPointerCapture?.(e.pointerId)) stage.releasePointerCapture(e.pointerId);
   stage.classList.remove("dragging");
-  setTimeout(() => (drag = null)); // 让紧随其后的 click 还能判断是否拖动过
+  const ended = drag;
+  setTimeout(() => {
+    if (drag === ended) drag = null; // 让紧随其后的 click 还能判断是否拖动过，不误清下一次拖拽
+  });
+});
+stage.addEventListener("pointercancel", () => {
+  stage.classList.remove("dragging");
+  drag = null;
 });
 stage.addEventListener("click", (e) => {
-  if (e.target === stage && !zoom) viewer.close(); // 点图片外的空白处关闭
+  if (drag?.moved) return;
+  if (zoom) {
+    if ((e.target === stage || e.target === vImg) && !onScrollbar(stage, e)) setZoom(null);
+    return;
+  }
+  if (e.target === stage) viewer.close(); // 点图片外的空白处关闭
 });
 
 /* 幻灯片：每 3 秒下一张，到已加载列表末尾时先取下一页，真正到底就停 */
@@ -1208,16 +1530,18 @@ function toggleInfo() {
 viewer.addEventListener("keydown", (e) => {
   if (e.target.closest("button") && e.key === " ") return; // 焦点在按钮上时空格是点按钮
   const key = e.key.toLowerCase();
-  if (e.key === "ArrowLeft") step(-1);
-  else if (e.key === "ArrowRight") step(1);
-  else if (e.key === " ") {
+  const noMod = !e.ctrlKey && !e.metaKey && !e.altKey;
+  if (e.key === "ArrowLeft" && noMod) step(-1);
+  else if (e.key === "ArrowRight" && noMod) step(1);
+  else if (e.key === " " && noMod) {
     e.preventDefault();
     setPlaying(!slideTimer);
-  } else if (key === "f") setFullscreen(!fullscreen);
-  else if (key === "i") toggleInfo();
-  else if (key === "s" && !e.ctrlKey && !e.metaKey) findSimilar(app.shown);
-  else if (key === "d" && !e.ctrlKey && !e.metaKey) showDay(app.shown);
-  else if ((e.ctrlKey || e.metaKey) && key === "c" && !getSelection().toString()) { // 选中了路径文字时照常复制文字
+  } else if (key === "f" && noMod) setFullscreen(!fullscreen);
+  else if (key === "i" && noMod) toggleInfo();
+  else if (key === "x" && noMod) toggleViewerSelect();
+  else if (key === "s" && noMod) findSimilar(app.shown);
+  else if (key === "d" && noMod) showDay(app.shown);
+  else if ((e.ctrlKey || e.metaKey) && !e.altKey && key === "c" && !getSelection().toString()) { // 选中了路径文字时照常复制文字
     e.preventDefault();
     copyImage();
   }
@@ -1233,6 +1557,15 @@ viewer.addEventListener("cancel", (e) => {
   }
 });
 viewer.addEventListener("close", () => {
+  clearTimeout(preloadTimer);
+  if (infoCtrl) {
+    infoCtrl.abort();
+    infoCtrl = null;
+  }
+  if (groupCtrl) {
+    groupCtrl.abort();
+    groupCtrl = null;
+  }
   setZoom(null);
   setPlaying(false);
   setFullscreen(false);
@@ -1243,6 +1576,7 @@ viewer.addEventListener("close", () => {
     tile.focus({ preventScroll: true });
   }
 });
+$("#v-select").addEventListener("click", toggleViewerSelect);
 $("#v-play").addEventListener("click", () => setPlaying(!slideTimer));
 $("#v-full").addEventListener("click", () => setFullscreen(!fullscreen));
 $("#v-info").addEventListener("click", toggleInfo);
@@ -1252,6 +1586,7 @@ $("#v-info").addEventListener("click", toggleInfo);
 let toastTimer;
 /* 底部提示：可带一个操作按钮；sticky 时不自动消失（等下一条提示替换） */
 function toast(text, { action, onAction, sticky } = {}) {
+  imageToastShown = false;
   const el = $("#toast");
   el.replaceChildren(text);
   if (action) {
@@ -1310,20 +1645,26 @@ async function opener(command, args) {
 
 /* 整理重复照片时，用户在资源管理器里删完照片回到窗口：标出列表里已删除的，再重新扫描让索引跟上 */
 let checkGoneOnReturn = false;
+const MISSING_CHUNK = 2500; // 后端 IdList 上限 5000，分片提交避免超限 422
 
 async function markDeleted() {
   const v = app.view;
   if (!checkGoneOnReturn || v?.mode !== "dups") return;
   checkGoneOnReturn = false;
   const ids = v.results.filter((r) => !r.gone).map((r) => r.id);
-  let d;
+  if (!ids.length) return;
+  const missing = [];
   try {
-    d = await sendJSON("POST", "/api/missing", { ids });
+    for (let offset = 0; offset < ids.length; offset += MISSING_CHUNK) {
+      const d = await sendJSON("POST", "/api/missing", { ids: ids.slice(offset, offset + MISSING_CHUNK) });
+      if (app.view !== v) return;
+      missing.push(...d.missing);
+    }
   } catch {
     return;
   }
-  if (app.view !== v || !d.missing.length) return;
-  const gone = new Set(d.missing);
+  if (app.view !== v || !missing.length) return;
+  const gone = new Set(missing);
   v.results.forEach((r, i) => {
     if (!gone.has(r.id)) return;
     r.gone = true;
@@ -1389,14 +1730,16 @@ function photoMenu(r, i) {
 /* ---------- 多选与导出 ---------- */
 
 function tileAt(i) {
-  return $(`#grid .tile[data-index="${i}"]`);
+  return tileEls[i] || null;
 }
 
 function updateSelbar() {
   const n = app.selected.size;
   $("#selbar").hidden = n === 0;
   $("#grid").classList.toggle("selecting", n > 0);
+  document.body.classList.toggle("selecting", n > 0);
   $("#sel-count").textContent = t("sel.count", { n });
+  if (viewer.open) syncViewerSelect();
 }
 
 function setSelected(i, on) {
@@ -1454,63 +1797,84 @@ async function revealSelected() {
   opener("reveal_item_in_dir", { paths });
 }
 
+let exporting = false;
+
 async function exportSelected() {
+  if (exporting) return;
+  const v = app.view;
   const items = [...app.selected.values()];
-  if (!items.length) return;
-  const dest = tauri?.dialog
-    ? await tauri.dialog.open({ directory: true, title: t("export.choose") })
-    : prompt(t("export.prompt"));
-  if (!dest) return;
-  // 重复照片页里每张都是单独列出来挑的，不再问要不要整组导出
-  const groups = app.view.mode === "dups" ? 0 : items.filter((r) => r.count > 1).length;
-  let includeGroups = false;
-  if (groups) {
-    const question = t("export.groups_question", { n: groups });
-    includeGroups = tauri?.dialog
-      ? await tauri.dialog.ask(question, {
-        title: t("export.dialog_title"), kind: "info", okLabel: t("export.whole_groups"), cancelLabel: t("export.shown_only"),
-      })
-      : confirm(`${question}\n${t("export.confirm_hint")}`);
-  }
-  toast(t("export.running"), { sticky: true });
+  if (!v || !items.length) return;
+  const selIds = items.map((r) => r.id);
+  const selSet = new Set(selIds);
+  const btn = $("#sel-export");
+  exporting = true;
+  btn.disabled = true;
   try {
-    const d = await sendJSON("POST", "/api/export", { ids: items.map((r) => r.id), dest, include_groups: includeGroups });
+    const dest = tauri?.dialog
+      ? await tauri.dialog.open({ directory: true, title: t("export.choose") })
+      : prompt(t("export.prompt"));
+    if (!dest) return;
+    // 重复照片页里每张都是单独列出来挑的，不再问要不要整组导出
+    const groups = v.mode === "dups" ? 0 : items.filter((r) => r.count > 1).length;
+    let includeGroups = false;
+    if (groups) {
+      const question = t("export.groups_question", { n: groups });
+      includeGroups = tauri?.dialog
+        ? await tauri.dialog.ask(question, {
+          title: t("export.dialog_title"), kind: "info", okLabel: t("export.whole_groups"), cancelLabel: t("export.shown_only"),
+        })
+        : confirm(`${question}\n${t("export.confirm_hint")}`);
+    }
+    toast(t("export.running"), { sticky: true });
+    const d = await sendJSON("POST", "/api/export", { ids: selIds, dest, include_groups: includeGroups });
     const parts = [t("export.done", { n: d.copied })];
     if (d.skipped) parts.push(t("export.skipped", { n: d.skipped }));
     if (d.failed.length) parts.push(t("export.failed_count", { n: d.failed.length }));
     const open = { action: t("export.open_folder"), onAction: () => opener("open_path", { path: d.dest }) };
     toast(parts.join(t("export.sep")), tauri ? open : {});
-    clearSelection();
+    if (app.view === v && app.selected.size === selSet.size && [...app.selected.values()].every((r) => selSet.has(r.id))) {
+      clearSelection();
+    }
   } catch (e) {
     toast(t("export.failed", { error: e.message }));
+  } finally {
+    exporting = false;
+    btn.disabled = false;
   }
 }
 
-/* 方向键在照片间移动焦点：按实际位置找最近的一张，月份标题打断行列也不受影响 */
+/* 方向键在照片间移动焦点：左右 O(1) 取邻项，上下只扫描前后有限窗口，月份标题打断行列也不受影响 */
 function moveFocus(tile, key) {
-  const tiles = [...$$("#grid .tile")];
+  const i = Number(tile.dataset.index);
+  if (key === "ArrowRight" || key === "ArrowLeft") {
+    const best = tileEls[i + (key === "ArrowRight" ? 1 : -1)];
+    if (best) {
+      best.focus();
+      best.scrollIntoView({ block: "nearest" });
+    }
+    return;
+  }
   const box = tile.getBoundingClientRect();
   const cx = box.left + box.width / 2;
+  const dir = key === "ArrowDown" ? 1 : -1;
+  const limit = dir > 0 ? Math.min(tileEls.length - 1, i + 60) : Math.max(0, i - 60);
   let best = null;
   let bestScore = Infinity;
-  for (const other of tiles) {
-    if (other === tile) continue;
+  let bestDistY = Infinity;
+  for (let j = i + dir; dir > 0 ? j <= limit : j >= limit; j += dir) {
+    const other = tileEls[j];
+    if (!other) continue;
     const b = other.getBoundingClientRect();
-    const dx = b.left + b.width / 2 - cx;
     const dy = b.top - box.top;
-    let score;
-    if (key === "ArrowRight") score = Math.abs(dy) < 2 && dx > 0 ? dx : Infinity;
-    else if (key === "ArrowLeft") score = Math.abs(dy) < 2 && dx < 0 ? -dx : Infinity;
-    else if (key === "ArrowDown") score = dy > 2 ? dy * 10 + Math.abs(dx) : Infinity;
-    else score = dy < -2 ? -dy * 10 + Math.abs(dx) : Infinity;
+    if (dir > 0 ? dy <= 2 : dy >= -2) continue;
+    const distY = Math.abs(dy);
+    if (best && distY > bestDistY + 2) break; // 已经越过目标行，后面的只会更远
+    const score = distY * 10 + Math.abs(b.left + b.width / 2 - cx);
     if (score < bestScore) {
       bestScore = score;
+      bestDistY = distY;
       best = other;
     }
-  }
-  // 行末按右键接到下一行开头，行首按左键接到上一行末尾
-  if (!best && (key === "ArrowRight" || key === "ArrowLeft")) {
-    best = tiles[tiles.indexOf(tile) + (key === "ArrowRight" ? 1 : -1)];
   }
   if (best) {
     best.focus();
@@ -1706,7 +2070,9 @@ $("#grid").addEventListener("click", (e) => {
   const tile = e.target.closest(".tile");
   if (!tile) return;
   const i = Number(tile.dataset.index);
-  if (e.target.closest(".similar-btn") && !app.selected.size) findSimilar(photoAt(i));
+  const r = photoAt(i);
+  if (!r || r.gone) return;
+  if (e.target.closest(".similar-btn") && !app.selected.size) findSimilar(r);
   else if (e.shiftKey && app.lastPick != null) selectRange(app.lastPick, i);
   else if (e.target.closest(".check") || e.ctrlKey || e.metaKey || app.selected.size) toggleSelect(i);
   else openViewer(i);
@@ -1720,6 +2086,11 @@ $("#grid").addEventListener("keydown", (e) => {
   } else if (e.key === " ") {
     e.preventDefault(); // 空格是选择，不是点开
     toggleSelect(Number(tile.dataset.index));
+  } else if (e.key === "Enter" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault(); // 多选态按 Enter 也照常打开预览，不落回 click 变成切换选中
+    if ($("#grid").classList.contains("stale")) return;
+    const i = Number(tile.dataset.index);
+    if (!photoAt(i)?.gone) openViewer(i);
   }
 });
 $("#grid").addEventListener("keyup", (e) => {
@@ -1799,12 +2170,18 @@ $("#refresh-note").addEventListener("click", reloadView);
 $("#time-menu").addEventListener("beforetoggle", (e) => {
   if (e.newState === "open") renderTimeMenu();
 });
+$("#time-menu").addEventListener("toggle", (e) => {
+  if (e.newState === "open") positionPopover($("#time-menu"), $("#time-btn"), true);
+});
 $("#time-clear").addEventListener("click", () => setTime(null));
 
 // 搜索框：点击或输入时显示建议（不在启动自动聚焦时弹出），方向键选择，Esc 只关下拉
 const qInput = $("#q");
 qInput.addEventListener("click", renderSuggest);
 qInput.addEventListener("input", renderSuggest);
+qInput.addEventListener("search", () => {
+  if (!qInput.value.trim()) exitSearchIfEmpty();
+});
 qInput.addEventListener("blur", () => setTimeout(hideSuggest, 100));
 qInput.addEventListener("keydown", (e) => {
   if (e.isComposing) return; // 中文输入法选词时不抢按键
@@ -1872,8 +2249,14 @@ document.addEventListener("mouseup", (e) => {
   if (e.button === 3) back(); // 鼠标侧键“后退”
 });
 window.addEventListener("focus", markDeleted);
-window.addEventListener("scroll", maybeLoadMore, { passive: true });
-window.addEventListener("resize", maybeLoadMore);
+if (typeof IntersectionObserver === "function") {
+  new IntersectionObserver((entries) => {
+    if (entries.some((e) => e.isIntersecting) && app.view?.hasMore && !app.view.loading) loadPage();
+  }, { rootMargin: "1200px 0px" }).observe($("#sentinel"));
+} else {
+  window.addEventListener("scroll", maybeLoadMore, { passive: true });
+  window.addEventListener("resize", maybeLoadMore);
+}
 $("#size-btn").addEventListener("click", () => setGridSize((app.gridSize + 1) % GRID_SIZES.length));
 window.addEventListener("wheel", (e) => {
   if (!e.ctrlKey) return;
