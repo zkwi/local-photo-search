@@ -4,6 +4,8 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-05
+
 ### Added
 
 - **JPEG XL (`.jxl`) support** (#1): index, preview, and search by image with `.jxl` files via `pillow-jxl-plugin`.
@@ -93,7 +95,8 @@ The first public release.
 - Upgrade in place: extract a new version over the old folder; if its Python dependencies changed, the first launch updates them.
 - Privacy and security: the background service only accepts requests addressed to this computer, the app window has a strict Content Security Policy, and no usage statistics are sent to Hugging Face.
 
-[Unreleased]: https://github.com/zkwi/local-photo-search/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/zkwi/local-photo-search/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/zkwi/local-photo-search/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/zkwi/local-photo-search/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/zkwi/local-photo-search/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/zkwi/local-photo-search/compare/v0.1.0...v0.2.0
