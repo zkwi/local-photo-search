@@ -60,6 +60,19 @@ def register_heif():
     return True
 
 
+def register_jxl() -> bool:
+    """让 Pillow 能读 JPEG XL (.jxl) 照片；没装 pillow-jxl-plugin 时跳过。"""
+    try:
+        import pillow_jxl
+    except ImportError:
+        return False
+    plugin = getattr(pillow_jxl, "JpegXLImagePlugin", None)
+    threads = getattr(plugin, "DECODE_THREADS", None)
+    if isinstance(threads, int) and not isinstance(threads, bool) and threads == -1:
+        plugin.DECODE_THREADS = 2  # 索引器多线程并发解码，避免单图拉满全部核心造成线程超卖
+    return True
+
+
 def load_config():
     """读取 config.json；相对路径按项目根目录解析。默认不预设照片文件夹，首次打开在界面里添加。"""
     cfg = {"photo_dirs": [], "index_dir": "index", "model": MODEL_ID}

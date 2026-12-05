@@ -1,6 +1,7 @@
 import errno
 import io
 import os
+import sys
 import threading
 
 import numpy as np
@@ -8,8 +9,9 @@ import torch
 from conftest import make_photo
 from PIL import Image
 
-from backend.common import open_db
+from backend.common import open_db, register_jxl
 from backend.indexer import (
+    EXTS,
     dhash,
     embed_pending,
     exif_time,
@@ -364,3 +366,125 @@ def test_load_index_returns_writable_matrix_and_basename_meta(tmp_path):
     assert meta[2]["name"] == "Screenshot_2025.png" and meta[2]["kind"] == "screenshot"
     assert groups == [1, 1]
     assert hashes == [42, None]
+
+
+def test_timestamp_windows_errno22_boundaries_never_raise():
+    """Issue #2：1970 前、epoch 0 本地时间、3001 后等边界 ISO 日期不得抛 OSError(Errno 22)。"""
+    boundary_dates = (
+        "0001-01-01 00:00:00",
+        "1900-01-01 00:00:00",
+        "1969-12-31 23:59:59",
+        "1970-01-01 00:00:00",
+        "1970-01-01 08:00:00",
+        "3002-01-01 00:00:00",
+        "9999-12-31 23:59:59",
+    )
+    for raw in boundary_dates:
+        res = timestamp(raw)
+        if os.name == "nt":
+            assert res is None, f"expected None on Windows for {raw}, got {res!r}"
+        else:
+            assert res is None or isinstance(res, float)
+
+
+def test_prepare_mtime_zero_returns_none_and_exif_skips_placeholder_years(tmp_path):
+    """mtime_ns<=0 不写入 epoch 0 拍摄时间；exif_time 跳过 0001/9999 等占位年份并回退下一标签。"""
+    src = make_photo(tmp_path / "no_exif.jpg", size=(64, 48))
+    _, _, _, taken_zero, _ = prepare(src, tmp_path / "t0.jpg", 0)
+    assert taken_zero is None
+    _, _, _, taken_neg, _ = prepare(src, tmp_path / "tneg.jpg", -1)
+    assert taken_neg is None
+
+    exif = Image.Exif()
+    exif.get_ifd(0x8769)[36867] = "0001:01:01 00:00:00"
+    exif.get_ifd(0x8769)[36868] = "9999:12:31 23:59:59"
+    exif[306] = "2024:05:06 07:08:09"
+    assert exif_time(exif) == "2024-05-06 07:08:09"
+
+    exif_only_placeholder = Image.Exif()
+    exif_only_placeholder.get_ifd(0x8769)[36867] = "0001:01:01 00:00:00"
+    exif_only_placeholder.get_ifd(0x8769)[36868] = "2101:01:01 00:00:00"
+    exif_only_placeholder[306] = "1899:12:31 23:59:59"
+    assert exif_time(exif_only_placeholder) is None
+
+
+def test_register_jxl_normal_thread_cap_and_import_error(monkeypatch):
+    """register_jxl 正常注册并限制默认解码线程上限；缺依赖触发 ImportError 时返回 False。"""
+    import pillow_jxl
+
+    assert ".jxl" in EXTS
+    assert register_jxl() is True
+    assert pillow_jxl.JpegXLImagePlugin.DECODE_THREADS == 2
+
+    monkeypatch.setattr(pillow_jxl.JpegXLImagePlugin, "DECODE_THREADS", -1)
+    assert register_jxl() is True
+    assert pillow_jxl.JpegXLImagePlugin.DECODE_THREADS == 2
+
+    monkeypatch.setitem(sys.modules, "pillow_jxl", None)
+    assert register_jxl() is False
+
+
+def test_jxl_scan_exif_rotation_alpha_and_corrupt_graceful(library, tmp_path):
+    """JXL 端到端索引：大小写后缀扫描、EXIF 时间与旋转转正、RGBA 浅色底合成、损坏裸流/容器头优雅记录错误。"""
+    photos, cfg = library
+
+    # 1) 带 EXIF DateTimeOriginal + Orientation=6 的 JXL（左上角红色，顺时针旋转 90° 后落到右上角）
+    rot_img = Image.new("RGB", (160, 80), (10, 10, 10))
+    for x in range(30):
+        for y in range(30):
+            rot_img.putpixel((x, y), (250, 20, 20))
+    exif = Image.Exif()
+    exif[274] = 6
+    exif.get_ifd(0x8769)[36867] = "2024:05:01 10:20:30"
+    rot_path = photos / "rot.jxl"
+    rot_img.save(rot_path, "JXL", exif=exif.tobytes(), lossless=True)
+
+    # 2) 大写 .JXL 后缀 + RGBA 透明图
+    rgba = Image.new("RGBA", (64, 48), (0, 0, 0, 0))
+    for x in range(20, 44):
+        for y in range(12, 36):
+            rgba.putpixel((x, y), (20, 30, 40, 255))
+    alpha_path = photos / "ALPHA.JXL"
+    rgba.save(alpha_path, "JXL", lossless=True)
+
+    # 3) 验证 open_image 与 prepare 对旋转和透明的处理
+    im_rot, w, h, taken, dh = prepare(rot_path, tmp_path / "rot_thumb.jpg", 0)
+    assert (w, h) == (80, 160)
+    assert im_rot.size == (80, 160)
+    assert taken == "2024-05-01 10:20:30"
+    assert (tmp_path / "rot_thumb.jpg").is_file()
+    assert -2**63 <= dh < 2**63
+    r, g, b = im_rot.getpixel((70, 10))
+    assert r > 220 and g < 40 and b < 40
+
+    im_alpha, aw, ah, _ = open_image(alpha_path)
+    assert (aw, ah) == (64, 48) and im_alpha.mode == "RGB"
+    assert im_alpha.getpixel((0, 0)) == (255, 255, 255)
+    assert im_alpha.getpixel((32, 24)) == (20, 30, 40)
+
+    # 4) 损坏 .jxl（裸流 \xff\x0a 与容器头签名）在 embed_pending 中优雅记录错误且不中断正常照片
+    bad_bare = photos / "bad_bare.jxl"
+    bad_bare.write_bytes(b"\xff\x0a\x00\x01\x02")
+    bad_box = photos / "bad_container.jxl"
+    bad_box.write_bytes(b"\x00\x00\x00\x0cJXL \r\n\x87\n\x00\x01")
+
+    con = open_db(cfg["index_dir"])
+    try:
+        sync = sync_files(con, cfg)
+        assert sync == {"removed": 0, "offline": [], "pending": 4}
+        stats = embed_pending(con, CountingModel(), cfg)
+        assert stats["embedded"] == 2 and stats["failed"] == 2
+        rows = {
+            os.path.basename(p): (emb is not None, err, dh_val, t_at)
+            for p, emb, err, dh_val, t_at in con.execute(
+                "SELECT path, embedding, error, dhash, taken_at FROM photos"
+            )
+        }
+        assert rows["rot.jxl"][0] is True and rows["rot.jxl"][1] is None
+        assert rows["rot.jxl"][2] is not None and rows["rot.jxl"][3] == "2024-05-01 10:20:30"
+        assert rows["ALPHA.JXL"][0] is True and rows["ALPHA.JXL"][1] is None
+        for bad_name in ("bad_bare.jxl", "bad_container.jxl"):
+            has_emb, err, _, _ = rows[bad_name]
+            assert has_emb is False and err is not None and "RuntimeError" in err
+    finally:
+        con.close()

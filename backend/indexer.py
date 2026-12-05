@@ -18,23 +18,14 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageOps
 
-from .common import IMAGE_TOKENS, load_config, load_model, open_db, register_heif
+from .common import IMAGE_TOKENS, load_config, load_model, open_db, register_heif, register_jxl
 
 log = logging.getLogger("indexer")
-# Register the JPEG XL decoder with Pillow for indexing and image queries.
-try:
-    import pillow_jxl  # noqa: F401
-except ImportError:
-    log.warning("JPEG XL support unavailable: pillow-jxl-plugin is not installed")
-    JXL_AVAILABLE = False
-else:
-    JXL_AVAILABLE = True
-
 EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
-if JXL_AVAILABLE:
-    EXTS.add(".jxl")
 if register_heif():
     EXTS |= {".heic", ".heif"}
+if register_jxl():
+    EXTS.add(".jxl")
 EMBED_SIDE = 1024  # 先缩到这个尺寸再送模型，模型内部还会按 token 预算缩放
 THUMB_SIDE = 480
 # 编码批大小：GPU 用 8（显存可控且速度快），CPU 用 2（单批持锁从十余秒降到数秒，降低边建索引边搜索的等待）
@@ -150,6 +141,8 @@ def exif_time(exif):
             dt = datetime(*map(int, m.groups()))
         except ValueError:
             continue  # 跳过 0000:00:00 00:00:00 等无效值并回退到下一个字段
+        if not (1900 <= dt.year <= 2100):
+            continue  # 跳过 0001/9999 等占位年份并回退到下一个字段
         return dt.strftime("%Y-%m-%d %H:%M:%S")
     return None
 
@@ -197,7 +190,7 @@ def prepare(path, thumb_path, mtime_ns):
     thumb = im.copy()
     thumb.thumbnail((THUMB_SIDE, THUMB_SIDE))
     thumb.save(thumb_path, "JPEG", quality=82)
-    if taken is None:
+    if taken is None and mtime_ns > 0:
         try:
             taken = datetime.fromtimestamp(mtime_ns / 1e9).strftime("%Y-%m-%d %H:%M:%S")
         except (OSError, OverflowError, ValueError):

@@ -34,7 +34,18 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 
-from .common import IMAGE_TOKENS, ROOT, AppError, load_config, load_model, model_cached, open_db, save_photo_dirs
+from .common import (
+    IMAGE_TOKENS,
+    ROOT,
+    AppError,
+    load_config,
+    load_model,
+    model_cached,
+    open_db,
+    register_heif,
+    register_jxl,
+    save_photo_dirs,
+)
 from .indexer import (
     THUMB_SIDE,
     dhash,
@@ -50,6 +61,8 @@ from .indexer import (
     to_rgb,
 )
 
+register_heif()
+register_jxl()
 CFG = load_config()
 log = logging.getLogger("server")
 PAGE_MAX = 500
@@ -173,7 +186,7 @@ def build_snapshot(with_vectors):
     years = {}
     for i in ids:
         taken_at = meta[i]["taken_at"]
-        if taken_at:
+        if taken_at and time_of[i] is not None:
             y = taken_at[:4]
             if len(y) == 4 and y.isascii() and y.isdigit() and y != "0000":
                 years[y] = years.get(y, 0) + 1
@@ -855,6 +868,19 @@ def _etag_matches(if_none_match, etag):
     return False
 
 
+def _file_response(path, st, media_type, headers, detail=None):
+    """返回文件响应；Windows 下 FileResponse 对早于 1970 或晚于 3001 的 st_mtime 调 formatdate 会抛 Errno 22，
+    此时回退直接返回字节流，避免 500。"""
+    try:
+        return FileResponse(path, media_type=media_type, stat_result=st, headers=headers)
+    except (OSError, OverflowError, ValueError):
+        try:
+            data = Path(path).read_bytes()
+        except OSError as e:
+            raise HTTPException(404, detail) from e
+        return Response(data, media_type=media_type, headers=headers)
+
+
 @app.get("/thumb/{pid}")
 def thumb(pid: int, request: Request):
     path = Path(CFG["index_dir"]) / "thumbs" / f"{pid}.jpg"
@@ -868,7 +894,7 @@ def thumb(pid: int, request: Request):
     headers = {"Cache-Control": "no-cache", "ETag": etag}
     if _etag_matches(request.headers.get("if-none-match"), etag):
         return Response(status_code=304, headers=headers)
-    return FileResponse(path, media_type="image/jpeg", stat_result=st, headers=headers)
+    return _file_response(path, st, "image/jpeg", headers)
 
 
 @app.get("/photo/{pid}")
@@ -905,10 +931,10 @@ def photo(pid: int, request: Request, max_side: int = Query(2048, ge=256, le=819
                     im = im.convert("RGBA") if has_alpha(im) else (im if im.mode == "RGB" else im.convert("RGB"))
                 else:
                     im = to_rgb(im)
-    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as e:
+    except (OSError, ValueError, SyntaxError, TypeError, RuntimeError, Image.DecompressionBombError) as e:
         raise HTTPException(404, {"code": "original_unavailable"}) from e
     if passthrough:
-        return FileResponse(path, media_type="image/jpeg", stat_result=st, headers=headers)
+        return _file_response(path, st, "image/jpeg", headers, detail={"code": "original_unavailable"})
     buf = io.BytesIO()
     if fmt == "png":  # 剪贴板只接受 PNG
         im.save(buf, "PNG", compress_level=1)
@@ -930,7 +956,7 @@ def info(pid: int):
             exif = im.getexif()
         make, model = str(exif.get(271) or "").strip("\x00 "), str(exif.get(272) or "").strip("\x00 ")
         out["camera"] = (model if make.lower() in model.lower() else f"{make} {model}".strip()) or None
-    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+    except (OSError, ValueError, SyntaxError, TypeError, RuntimeError, Image.DecompressionBombError):
         pass  # 原图不可访问或损坏时回退索引里的文件大小，界面照常显示其他信息
     return out
 

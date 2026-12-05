@@ -1,5 +1,6 @@
 """后端接口里不依赖真模型的行为。"""
 import asyncio
+import errno
 import io
 import json
 import os
@@ -943,3 +944,223 @@ def test_boot_index_new_error_keeps_ready_and_triggers_queued_rescan(library, mo
     assert server.S.phase == "ready" and server.S.error is None
     assert server.S.warning == {"code": "scan_failed", "detail": "RuntimeError: disk full"}
     assert server.S.task is None and not lock.locked()
+
+
+def test_legacy_dirty_taken_at_db_recovers_in_snapshot_and_boot(library, monkeypatch):
+    """Issue #2：含 v0.4.0 遗留脏 taken_at 的旧库，build_snapshot 与 boot 均正常恢复且不入 snap.years。"""
+    from backend import server
+    from backend.common import open_db
+
+    _, cfg = library
+    con = open_db(cfg["index_dir"])
+    try:
+        emb = np.array([1.0, 0.0], dtype=np.float16).tobytes()
+        rows = [
+            (1, "/p/ok.jpg", "2025-05-01 10:00:00"),
+            (2, "/p/epoch_local.jpg", "1970-01-01 08:00:00"),
+            (3, "/p/epoch_utc.jpg", "1970-01-01 00:00:00"),
+            (4, "/p/y1900.jpg", "1900-01-01 00:00:00"),
+            (5, "/p/y0001.jpg", "0001-01-01 00:00:00"),
+            (6, "/p/y9999.jpg", "9999-12-31 23:59:59"),
+            (7, "/p/bad_cal.jpg", "2024-99-99 00:00:00"),
+        ]
+        for pid, path, taken in rows:
+            con.execute(
+                "INSERT INTO photos(id, path, size, mtime_ns, width, height, taken_at, embedding) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (pid, path, 100, 1, 10, 10, taken, emb),
+            )
+        con.commit()
+    finally:
+        con.close()
+
+    monkeypatch.setattr(server, "CFG", cfg)
+    snap = server.build_snapshot(with_vectors=False)
+    assert len(snap.ids) == 7
+    assert snap.time_of[7] is None
+    assert 2024 not in {y for y, _ in snap.years}
+    if os.name == "nt":
+        for bad_pid in (2, 3, 4, 5, 6):
+            assert snap.time_of[bad_pid] is None
+        assert snap.years == [[2025, 1]]
+
+    # 模拟真实启动 boot() 打开该旧库：不会因 Errno 22 卡死在 Startup failed
+    lock = threading.Lock()
+    monkeypatch.setattr(server.S, "phase", "starting")
+    monkeypatch.setattr(server.S, "stage", "reading_index")
+    monkeypatch.setattr(server.S, "error", None)
+    monkeypatch.setattr(server.S, "warning", None)
+    monkeypatch.setattr(server.S, "task", None)
+    monkeypatch.setattr(server.S, "model", None)
+    monkeypatch.setattr(server.S, "bg", None)
+    monkeypatch.setattr(server.S, "snap", None)
+    monkeypatch.setattr(server.S, "scan_lock", lock)
+    monkeypatch.setattr(server.S, "scan_state_lock", threading.Lock())
+    monkeypatch.setattr(server.S, "cancel_scan", threading.Event())
+    monkeypatch.setattr(server.S, "rescan_again", False)
+    monkeypatch.setattr(server, "model_cached", lambda _m: True)
+    monkeypatch.setattr(server, "load_model", lambda _m: StubModel())
+    # 跳过 sync_files 对虚拟路径 /p/*.jpg 的清理，保留旧库全部 7 条记录进入 ready
+    monkeypatch.setattr(server, "scan", lambda _con: {"removed": 0, "offline": [], "pending": 0})
+    monkeypatch.setattr(server, "hash_missing", lambda _con: None)
+    monkeypatch.setattr(server, "index_new", lambda _con, _sync: None)
+
+    server.boot()
+    assert server.S.phase == "ready" and server.S.error is None
+    assert len(server.S.snap.ids) == 7
+    if os.name == "nt":
+        assert server.S.snap.years == [[2025, 1]]
+    st, status_body = call("GET", "/api/status")
+    assert st == 200 and status_body["phase"] == "ready" and status_body["years"] == server.S.snap.years
+    assert call("GET", "/api/recent")[0] == 200
+
+
+def test_photo_and_thumb_tolerate_negative_mtime_and_pillow_type_error(library, ready, tmp_path, monkeypatch):
+    """Issue #2：负 st_mtime（Windows FileResponse Errno 22）返回 200；Pillow TypeError 优雅降级不 500。"""
+    _, cfg = library
+    monkeypatch.setattr(ready, "CFG", cfg)
+
+    src = make_photo(tmp_path / "pre1970.jpg", color=(90, 120, 150), size=(64, 48), orientation=1)
+    os.utime(src, (-86400 * 2, -86400 * 2))
+
+    thumbs = tmp_path / "index" / "thumbs"
+    thumbs.mkdir(parents=True, exist_ok=True)
+    th = make_photo(thumbs / "1.jpg", color=(40, 80, 120), size=(48, 36), orientation=1)
+    os.utime(th, (-86400 * 2, -86400 * 2))
+
+    monkeypatch.setattr(
+        ready.S, "snap", ready.Snapshot(ids=[1], meta={1: {"path": str(src), "bytes": src.stat().st_size}})
+    )
+
+    # 1) 真实负 mtime：/photo/{pid} 与 /thumb/{pid} 均返回 200 原字节，不抛 Errno 22 500
+    r_photo = call_raw("GET", "/photo/1")
+    assert r_photo.status_code == 200 and r_photo.headers["content-type"].startswith("image/jpeg")
+    assert r_photo.content == src.read_bytes()
+    assert r_photo.headers["cache-control"] == "no-cache" and r_photo.headers["etag"]
+    assert call_raw("GET", "/photo/1", headers={"If-None-Match": r_photo.headers["etag"]}).status_code == 304
+
+    r_thumb = call_raw("GET", "/thumb/1")
+    assert r_thumb.status_code == 200 and r_thumb.content == th.read_bytes()
+
+    # 2) 回退路径中若文件读取本身失败（OSError），返回 404（跨平台覆盖 _file_response 异常处理）
+    def raise_einval(*a, **kw):
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+    monkeypatch.setattr(ready, "FileResponse", raise_einval)
+    with pytest.raises(HTTPException) as exc_info:
+        ready._file_response(
+            tmp_path / "vanished.jpg", os.stat(src), "image/jpeg", {"Cache-Control": "no-cache"},
+            detail={"code": "original_unavailable"},
+        )
+    assert exc_info.value.status_code == 404 and exc_info.value.detail == {"code": "original_unavailable"}
+
+    # 3) Pillow TypeError：/photo/{pid} 返回 404 original_unavailable，/api/info/{pid} 返回 200 且 camera=None
+    def raise_type_error(*a, **kw):
+        raise TypeError("required argument is not an integer")
+
+    monkeypatch.setattr(Image, "open", raise_type_error)
+    assert call("GET", "/photo/1") == (404, {"detail": {"code": "original_unavailable"}})
+    assert call("GET", "/api/info/1") == (200, {"bytes": src.stat().st_size, "camera": None})
+
+
+def test_jxl_photo_info_and_image_query_endpoints(ready, tmp_path, monkeypatch):
+    """JXL 端到端接口：/photo 转正与透明处理、/api/info 读相机、/api/image-query 多输入方式、损坏 JXL 无 500。"""
+    # 1) 旋转 + EXIF 相机的 JXL
+    rot_img = Image.new("RGB", (160, 80), (15, 25, 35))
+    for x in range(30):
+        for y in range(30):
+            rot_img.putpixel((x, y), (250, 20, 20))
+    exif = Image.Exif()
+    exif[271] = "Sony"
+    exif[272] = "ILCE-7M4"
+    exif[274] = 6
+    rot_jxl = tmp_path / "rot.jxl"
+    rot_img.save(rot_jxl, "JXL", exif=exif.tobytes(), lossless=True)
+
+    # 2) RGBA 透明 JXL
+    rgba = Image.new("RGBA", (64, 48), (0, 0, 0, 0))
+    for x in range(20, 44):
+        for y in range(12, 36):
+            rgba.putpixel((x, y), (30, 40, 50, 255))
+    alpha_jxl = tmp_path / "alpha.jxl"
+    rgba.save(alpha_jxl, "JXL", lossless=True)
+
+    # 3) 损坏 JXL（裸流与容器头均触发 pillow-jxl-plugin RuntimeError）
+    bad_bare = tmp_path / "bad_bare.jxl"
+    bad_bare.write_bytes(b"\xff\x0a\x00\x01\x02")
+    bad_box = tmp_path / "bad_box.jxl"
+    bad_box.write_bytes(b"\x00\x00\x00\x0cJXL \r\n\x87\n\x00\x01")
+
+    meta = {
+        1: {"path": str(rot_jxl), "name": "rot.jxl", "bytes": 111, "width": 80, "height": 160,
+            "taken_at": None, "kind": "photo"},
+        2: {"path": str(alpha_jxl), "name": "alpha.jxl", "bytes": 222, "width": 64, "height": 48,
+            "taken_at": None, "kind": "photo"},
+        3: {"path": str(bad_bare), "name": "bad_bare.jxl", "bytes": 333, "width": 10, "height": 10,
+            "taken_at": None, "kind": "photo"},
+        4: {"path": str(bad_box), "name": "bad_box.jxl", "bytes": 444, "width": 10, "height": 10,
+            "taken_at": None, "kind": "photo"},
+    }
+    snap = ready.Snapshot(
+        ids=[1, 2, 3, 4], meta=meta, pos={1: 0, 2: 1, 3: 2, 4: 3},
+        group_of={1: 1, 2: 2, 3: 3, 4: 4}, members={1: [1], 2: [2], 3: [3], 4: [4]},
+    )
+    snap.mat = torch.tensor([[0.6, 0.8], [1.0, 0.0], [0.0, 1.0], [0.0, 1.0]])
+    snap.is_shot = torch.tensor([False, False, False, False])
+    monkeypatch.setattr(ready.S, "snap", snap)
+
+    # /photo/{pid}：旋转 JXL 转正、RGBA JXL 分别保留 alpha / 合成浅色底、损坏 JXL 404 不 500
+    r_rot = call_raw("GET", "/photo/1")
+    assert r_rot.status_code == 200 and r_rot.headers["content-type"].startswith("image/jpeg")
+    out_rot = Image.open(io.BytesIO(r_rot.content))
+    assert out_rot.size == (80, 160)
+    rr, rg, rb = out_rot.getpixel((70, 10))
+    assert rr > 210 and rg < 50 and rb < 50
+
+    r_png = call_raw("GET", "/photo/2", params={"fmt": "png"})
+    assert r_png.status_code == 200
+    out_png = Image.open(io.BytesIO(r_png.content))
+    assert out_png.mode == "RGBA" and out_png.getpixel((0, 0))[3] == 0
+
+    r_jpg = call_raw("GET", "/photo/2", params={"fmt": "jpeg"})
+    assert r_jpg.status_code == 200
+    out_jpg = Image.open(io.BytesIO(r_jpg.content))
+    assert out_jpg.mode == "RGB" and all(c > 240 for c in out_jpg.getpixel((0, 0)))
+
+    assert call("GET", "/photo/3") == (404, {"detail": {"code": "original_unavailable"}})
+    assert call("GET", "/photo/4") == (404, {"detail": {"code": "original_unavailable"}})
+
+    # /api/info/{pid}：读取 JXL 相机型号；损坏 JXL 200 回退 camera=None 不 500
+    assert call("GET", "/api/info/1") == (200, {"bytes": rot_jxl.stat().st_size, "camera": "Sony ILCE-7M4"})
+    assert call("GET", "/api/info/3") == (200, {"bytes": bad_bare.stat().st_size, "camera": None})
+    assert call("GET", "/api/info/4") == (200, {"bytes": bad_box.stat().st_size, "camera": None})
+
+    # /api/image-query + /api/image-search/{qid}：image/jxl、octet-stream、JSON path 与损坏 JXL
+    jxl_bytes = rot_jxl.read_bytes()
+    st1, q1 = call("POST", "/api/image-query", content=jxl_bytes, headers={"Content-Type": "image/jxl"})
+    assert st1 == 200 and q1["preview"].startswith("data:image/jpeg;base64,")
+    assert (q1["width"], q1["height"]) == (80, 160)
+
+    st2, q2 = call(
+        "POST", "/api/image-query", content=jxl_bytes, headers={"Content-Type": "application/octet-stream"}
+    )
+    assert st2 == 200 and q2["qid"] == q1["qid"]
+
+    st3, q3 = call("POST", "/api/image-query", json={"path": str(rot_jxl)})
+    assert st3 == 200 and q3["qid"] == q1["qid"]
+
+    st_s, page = call("GET", f"/api/image-search/{q1['qid']}")
+    assert st_s == 200 and page["results"][0]["id"] == 2 and page["results"][0]["score"] == 1.0
+
+    # 损坏 JXL 均返回 400 image_unreadable，不 500
+    for bad_file in (bad_bare, bad_box):
+        raw = bad_file.read_bytes()
+        assert call("POST", "/api/image-query", content=raw, headers={"Content-Type": "image/jxl"}) == (
+            400, {"detail": {"code": "image_unreadable"}}
+        )
+        assert call("POST", "/api/image-query", content=raw, headers={"Content-Type": "application/octet-stream"}) == (
+            400, {"detail": {"code": "image_unreadable"}}
+        )
+        assert call("POST", "/api/image-query", json={"path": str(bad_file)}) == (
+            400, {"detail": {"code": "image_unreadable"}}
+        )

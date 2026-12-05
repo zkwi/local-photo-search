@@ -11,7 +11,7 @@ import random
 import shutil
 from pathlib import Path
 
-EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".heif"}
+EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".heif", ".jxl"}
 
 
 def unique_flat_name(rel: Path, used: set[str]) -> str:
