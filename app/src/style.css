@@ -668,6 +668,8 @@ kbd {
 .stats { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 0 0 14px; font-size: 13px; }
 .stats dt { color: var(--muted); }
 .stats dd { margin: 0; overflow-wrap: anywhere; }
+.stats summary { cursor: pointer; color: var(--accent); }
+.skipped-paths { max-height: 9em; overflow: auto; white-space: pre-wrap; margin-top: 4px; }
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .row .hint { margin: 0; }
 

@@ -32,6 +32,7 @@ def snapshot(rows):
         hashed=np.array([r[2] is not None for r in rows]))
     snap.mat = torch.tensor([r[1] for r in rows], dtype=torch.float32)
     snap.is_shot = torch.tensor([r[6] for r in rows])
+    snap.counts["screenshot"] = int(snap.is_shot.sum())
     return snap
 
 
@@ -55,8 +56,18 @@ LIBRARY = [
 ]
 
 
-def test_find_duplicates_classifies_groups():
-    groups = find_duplicates(snapshot(LIBRARY))
+def library_with_copies(tmp_path):
+    snap = snapshot(LIBRARY)
+    for pid in (1, 2):
+        path = tmp_path / f"{pid}.jpg"
+        with path.open("wb") as f:
+            f.truncate(snap.meta[pid]["bytes"])
+        snap.meta[pid]["path"] = str(path)
+    return snap
+
+
+def test_find_duplicates_classifies_groups(tmp_path):
+    groups = find_duplicates(library_with_copies(tmp_path))
     assert [g["cat"] for g in groups] == ["identical", "near", "similar"]  # 完全相同的排最前
 
     same, copies, burst = groups
@@ -70,8 +81,37 @@ def test_find_duplicates_classifies_groups():
     assert set(burst["roles"].values()) == {"similar"} and burst["extra"] == 0
 
 
-def test_page_keeps_groups_whole_and_counts_categories():
-    groups = find_duplicates(snapshot(LIBRARY))
+def test_same_visual_scores_are_not_file_identity(tmp_path):
+    """大小、dHash 和向量相同，只差最后一个字节的两份截图也不能被一键勾选。"""
+    snap = library_with_copies(tmp_path)
+    snap.is_shot[:2] = True
+    different = tmp_path / "2.jpg"
+    with different.open("r+b") as f:
+        f.seek(-1, 2)
+        f.write(b"x")
+    for offline in (False, True):
+        if offline:
+            different.unlink()
+        group = next(g for g in find_duplicates(snap) if 1 in g["ids"])
+        assert group["roles"] == {1: "similar", 2: "similar"} and group["extra"] == 0
+
+
+def test_mixed_group_keeps_one_of_each_distinct_file(tmp_path):
+    rows = [(pid, vec(0), H, 3, BIG, None, False, 1) for pid in range(1, 6)]
+    snap = snapshot(rows)
+    for pid, data in enumerate((b"aaa", b"bbb", b"aaa", b"bbb", b"ccc"), 1):
+        path = tmp_path / f"{pid}.jpg"
+        path.write_bytes(data)
+        snap.meta[pid]["path"] = str(path)
+    (group,) = find_duplicates(snap)
+    assert group["roles"] == {1: "keep", 2: "near", 3: "identical", 4: "identical", 5: "near"}
+    page = page_duplicates([group], lambda _: True, "identical", 0, 120)
+    assert page["extra"] == page["groups"][0]["extra"] == 6
+    assert group["extra"] == 12
+
+
+def test_page_keeps_groups_whole_and_counts_categories(tmp_path):
+    groups = find_duplicates(library_with_copies(tmp_path))
     every = lambda pid: True  # noqa: E731
     page = page_duplicates(groups, every, "all", 0, 1)
     assert [g["cat"] for g in page["groups"]] == ["identical"] and page["has_more"]  # 不够一组也给整组
@@ -120,10 +160,10 @@ def test_describe_ignores_flat_black_and_white_dhash_in_same_group():
         assert g["cat"] == "similar" and set(g["roles"].values()) == {"similar"} and g["extra"] == 0
 
 
-def test_near_pairs_across_step_chunks(monkeypatch):
+def test_near_pairs_across_step_chunks(monkeypatch, tmp_path):
     from backend import duplicates
 
     monkeypatch.setattr(duplicates, "STEP", 2)
-    groups = find_duplicates(snapshot(LIBRARY))
+    groups = find_duplicates(library_with_copies(tmp_path))
     assert [g["cat"] for g in groups] == ["identical", "near", "similar"]
     assert [g["ids"] for g in groups] == [[1, 2], [3, 4], [8, 7]]

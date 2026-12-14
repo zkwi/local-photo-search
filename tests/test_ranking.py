@@ -81,6 +81,25 @@ def test_page_folds_groups_and_filters():
     assert [h["id"] for h in hits] == [13, 12]  # 找相似时，原图所在的整组都不出现
 
 
+def test_tied_scores_do_not_repeat_or_skip_groups_across_pages():
+    from backend.server import Snapshot, page_by_score
+
+    ids = list(range(2000))
+    group_of = {i: i - i % 2 for i in ids}
+    snap = Snapshot(ids=ids, meta=dict.fromkeys(ids, {}), group_of=group_of,
+                    members={i: [i, i + 1] for i in ids[::2]})
+    scores = torch.tensor([(i // 2) % 10 for i in ids], dtype=torch.float32)
+    expected = sorted(ids[::2], key=lambda i: -(i // 2 % 10))
+    actual = []
+    while True:
+        hits, more = page_by_score(snap, scores, len(actual), 120, "all")
+        actual.extend(h["id"] for h in hits)
+        if not more:
+            break
+        assert hits and len(actual) < len(expected)
+    assert actual == expected
+
+
 def test_text_bias_matches_full_matmul():
     gen = torch.Generator().manual_seed(7)
     bg = torch.randn((94, 32), generator=gen)

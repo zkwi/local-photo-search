@@ -216,6 +216,56 @@ def test_scan_protects_disconnected_subdir_index(library, monkeypatch):
         con.close()
 
 
+def test_permission_loss_keeps_previous_index_until_real_deletion(library, monkeypatch):
+    photos, cfg = library
+    sub = photos / "restricted"
+    sub.mkdir()
+    path = make_photo(sub / "kept.jpg")
+    con = open_db(cfg["index_dir"])
+    try:
+        sync_files(con, cfg)
+        embed_pending(con, CountingModel(), cfg)
+        pid = con.execute("SELECT id FROM photos").fetchone()[0]
+        thumb = photos.parent / "index" / "thumbs" / f"{pid}.jpg"
+        real_scandir = os.scandir
+
+        def deny(folder):
+            if str(folder) == str(sub):
+                raise PermissionError("temporarily unavailable")
+            return real_scandir(folder)
+
+        with monkeypatch.context() as m:
+            m.setattr(os, "scandir", deny)
+            assert sync_files(con, cfg) == {"removed": 0, "offline": [], "pending": 0}
+            assert thumb.is_file()
+        assert sync_files(con, cfg)["pending"] == 0
+        path.unlink()
+        assert sync_files(con, cfg)["removed"] == 1
+        assert not thumb.exists()
+    finally:
+        con.close()
+
+
+def test_retry_only_visible_failed_files(library):
+    photos, cfg = library
+    broken = photos / "bad.jpg"
+    broken.write_bytes(b"broken")
+    make_photo(photos / "good.jpg")
+    con = open_db(cfg["index_dir"])
+    try:
+        sync_files(con, cfg)
+        assert embed_pending(con, CountingModel(), cfg)["failed"] == 1
+        assert sync_files(con, cfg)["pending"] == 0  # 启动时不重试
+        offline = photos.with_name("offline")
+        photos.rename(offline)
+        assert sync_files(con, cfg, retry_failed=True)["pending"] == 0
+        offline.rename(photos)
+        assert sync_files(con, cfg, retry_failed=True)["pending"] == 1
+        assert con.execute("SELECT path FROM photos WHERE embedding IS NULL").fetchall() == [(str(broken),)]
+    finally:
+        con.close()
+
+
 def test_exif_time_fallback_and_suffixes():
     exif = Image.Exif()
     exif.get_ifd(0x8769)[36867] = "0000:00:00 00:00:00"

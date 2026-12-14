@@ -181,7 +181,7 @@ async function pollStatus(epoch) {
   } else if (s.task) {
     setStatus("busy", t(`task.${s.task.stage}`, s.task));
   } else {
-    const warning = warningText(s.warning);
+    const warning = [warningText(s.warning), s.skipped && t("settings.skipped_hint", { n: s.skipped })].filter(Boolean).join("\n");
     const ready = t(s.screenshots ? "status.ready" : "status.ready_no_shots", // 没有截图时不写“0 张截图”
       { photos: t("count.photos", { n: s.count }), shots: t("count.screenshots", { n: s.screenshots }) });
     setStatus(warning ? "warn" : "ready", ready + (warning ? t("status.has_warning") : ""), warning);
@@ -197,7 +197,8 @@ async function pollStatus(epoch) {
   // 已经满屏了就只提示，免得正在看的照片隔一会儿跳一下。整个任务结束时停在顶部的话再刷新一次；
   // 大图预览打开或多选期间不静默替换底层列表，只提示刷新，防止当前索引错位或清空勾选
   const grew = prev && s.count !== prev.count;
-  const finished = prev?.task && !s.task;
+  // 很快的重扫可能完全落在两次轮询之间，且替换文件后总数可以不变。
+  const finished = prev && !s.task && (prev.task || s.scan_id !== prev.scan_id);
   if ((grew || finished) && app.view?.mode === "recent" && !app.stack.length) {
     const shouldReload = app.view.results.length < PAGE || (finished && window.scrollY < 200);
     const defer = viewer.open || app.selected.size > 0;
@@ -212,7 +213,7 @@ async function pollStatus(epoch) {
     $("#refresh-note").textContent = t("toolbar.refresh_updated");
     $("#refresh-note").hidden = false;
   }
-  if (prev?.task && !s.task && settings.open) renderLibrary();
+  if (finished && settings.open) renderLibrary();
   refreshWelcome();
   const busy = s.phase !== "ready" || s.task || Date.now() < pollUntil;
   if (s.phase !== "error" && busy) pollTimer = setTimeout(() => pollStatus(epoch), 800);
@@ -302,8 +303,6 @@ function openView(spec, push = true) {
 
 function goHome() {
   app.stack = [];
-  app.time = null;
-  syncTimeButton();
   openView({ mode: "recent", label: t("summary.all"), path: "/api/recent" }, false);
 }
 
@@ -373,6 +372,9 @@ function submitQuery(raw) {
     $("#q").value = q;
   }
   if (!q) {
+    app.pending = null;
+    // 还在读索引时先保留日期，首次可浏览时 goHome 会按此筛选。
+    if (!app.status?.browsable) return updateToolbar();
     openView({ mode: "recent", label: t("summary.all"), path: "/api/recent" }); // 只说了时间：浏览这段时间的照片
     return;
   }
@@ -863,7 +865,10 @@ async function loadPage(reset = false) {
     v.total = data.total ?? v.total;
     v.photos = data.photos ?? v.photos;
     v.tookMs = data.took_ms ?? v.tookMs;
-    if (v.mode === "dups") Object.assign(v, { groups: data.groups, extra: data.extra, counts: data.counts });
+    if (v.mode === "dups") {
+      v.scanId ??= data.scan_id; // 锁定第一页的扫描序号，不能用后续页覆盖
+      Object.assign(v, { groups: data.groups, extra: data.extra, counts: data.counts });
+    }
   } catch (e) {
     if (seq !== pageSeq || app.view !== v || e?.name === "AbortError") return;
     v.hasMore = false;
@@ -1009,10 +1014,31 @@ function dupHead(r) {
   return box;
 }
 
-function selectExtras(g) {
-  app.view.results.forEach((r, i) => {
-    if (r.dup?.g === g && (r.dup.role === "identical" || r.dup.role === "near")) setSelected(i, true);
+async function selectExtras(g = null) {
+  const v = app.view;
+  // 重扫后用户可以继续看旧列表，但不能用上一轮的内容核验结果来勾选。
+  let status;
+  try {
+    status = await getJSON("/api/status");
+  } catch (e) {
+    if (app.view === v) toast(t("toast.load_failed", { error: e.message }));
+    return;
+  }
+  if (app.view !== v) return;
+  if (status.task || status.scan_id !== v.scanId) {
+    $("#refresh-note").textContent = t("toolbar.refresh_updated");
+    $("#refresh-note").hidden = false;
+    toast(t("dups.refresh_first"));
+    return;
+  }
+  // 删除过成员的组先等重扫，原来建议保留的那一份可能已不存在。
+  const changed = new Set(v.results.filter((r) => r.gone).map((r) => r.dup.g));
+  v.results.forEach((r, i) => {
+    if (g !== null && r.dup.g !== g) return;
+    const extra = r.dup.role === "identical" || (v.cat !== "identical" && r.dup.role === "near");
+    setSelected(i, extra && !changed.has(r.dup.g));
   });
+  app.lastPick = null;
   updateSelbar();
 }
 
@@ -1101,6 +1127,13 @@ function welcomeCard() {
         textContent: t("welcome.indexing_progress", { done: task.done, total: task.total }) }));
     return box;
   }
+  if (app.status?.skipped) {
+    box.dataset.state = `skipped-${app.status.skipped}`;
+    const btn = Object.assign(document.createElement("button"), { type: "button", className: "btn primary", textContent: t("settings.title") });
+    btn.addEventListener("click", openSettings);
+    box.append(Object.assign(document.createElement("p"), { textContent: t("settings.skipped_hint", { n: app.status.skipped }) }), btn);
+    return box;
+  }
   box.dataset.state = "empty";
   const h = Object.assign(document.createElement("h2"), { textContent: t("welcome.title") });
   const p = Object.assign(document.createElement("p"), { textContent: t("welcome.text") });
@@ -1182,7 +1215,7 @@ let selectingIdentical = false;
 async function selectAllIdentical() {
   if (selectingIdentical) return;
   const v = app.view;
-  if (!v || v.mode !== "dups") return;
+  if (!v || v.mode !== "dups" || v.cat !== "identical") return;
   const btn = $("#dup-select-all");
   selectingIdentical = true;
   btn.disabled = true;
@@ -1191,11 +1224,8 @@ async function selectAllIdentical() {
       if (v.loading) await sleep(50); // loadPage 遇到正在加载会直接返回，不能空转等
       else await loadPage();
     }
-    if (app.view !== v) return;
-    v.results.forEach((r, i) => {
-      if (r.dup?.role === "identical") setSelected(i, true);
-    });
-    updateSelbar();
+    if (app.view !== v || v.error) return;
+    await selectExtras();
   } finally {
     selectingIdentical = false;
     btn.disabled = false;
@@ -2224,6 +2254,16 @@ async function renderLibrary() {
   const ready = app.status?.phase === "ready";
   const photos = t("count.photos", { n: library.count });
   const shots = t("count.screenshots", { n: library.screenshots });
+  const skipped = library.skipped_paths || [];
+  const skippedRow = skipped.length ? statRow(t("settings.stat_skipped"), t("settings.skipped_hint", { n: skipped.length })) : [];
+  if (skipped.length) {
+    const details = document.createElement("details");
+    details.append(
+      Object.assign(document.createElement("summary"), { textContent: t("settings.skipped_paths") }),
+      Object.assign(document.createElement("div"), { className: "skipped-paths", textContent: skipped.join("\n") }),
+    );
+    skippedRow[1].append(details);
+  }
   const groups = statRow(t("settings.stat_groups"), library.groups ? t("settings.stat_groups_value", { n: library.groups }) : t("settings.none"));
   if (library.groups) {
     const review = Object.assign(document.createElement("button"), { type: "button", className: "link", textContent: t("settings.review") });
@@ -2238,6 +2278,7 @@ async function renderLibrary() {
   if (tauri) index[1].append(" · ", openFolderLink(library.index_dir));
   $("#lib-stats").replaceChildren(
     ...statRow(t("settings.stat_photos"), library.screenshots ? t("settings.stat_photos_value", { photos, shots }) : photos),
+    ...skippedRow,
     ...groups,
     ...index,
     ...statRow(t("settings.stat_model"), `${library.model}${library.device ? ` · ${library.device}` : ""}`),
@@ -2282,7 +2323,7 @@ async function removeDir(path) {
 
 async function startRescan() {
   try {
-    const d = await sendJSON("POST", "/api/rescan");
+    const d = await sendJSON("POST", "/api/rescan?retry_failed=true");
     toast(t(d.rescan === "queued" ? "settings.rescan_queued" : "settings.rescan_started"));
     startPolling(3000);
   } catch (e) {
@@ -2308,6 +2349,8 @@ $("#search-form").addEventListener("submit", (e) => {
 $("#home").addEventListener("click", () => {
   $("#q").value = "";
   app.pending = null;
+  app.time = null; // 只在用户主动回首页时清空，启动时保留已输入的日期
+  syncTimeButton();
   goHome();
 });
 $("#back").addEventListener("click", back);

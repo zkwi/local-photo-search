@@ -60,11 +60,6 @@ def walk_images(root, *, failed_subdirs=None):
         try:
             with os.scandir(cur) as it:
                 entries = list(it)
-        except PermissionError as err:
-            if is_root:
-                raise
-            log.warning("跳过无权限子目录 %s：%s", cur, err)
-            continue
         except OSError as err:
             if is_root:
                 raise
@@ -82,10 +77,12 @@ def walk_images(root, *, failed_subdirs=None):
                     yield e.path, st.st_size, st.st_mtime_ns
             except OSError as err:
                 log.warning("跳过无法读取的条目 %s：%s", e.path, err)
+                if failed_subdirs is not None and not isinstance(err, FileNotFoundError):
+                    failed_subdirs.append(e.path)
 
 
 def _scan(photo_dirs):
-    """返回 (照片列表, 无法访问的根目录, 需保护已有索引的目录列表)。"""
+    """返回 (照片列表, 无法访问的根目录, 需保护已有索引的目录或文件)。"""
     files, offline, failed_subdirs = [], [], []
     for d in photo_dirs:
         sub_err = []
@@ -261,7 +258,7 @@ def thumbs_dir(cfg):
     return path
 
 
-def sync_files(con, cfg):
+def sync_files(con, cfg, *, retry_failed=False):
     """把磁盘上的增删改同步到 photos 表，需要重新编码的行把 embedding 置空。
 
     返回 {"removed": 删除数, "offline": 无法访问的目录, "pending": 待编码数}。
@@ -273,7 +270,8 @@ def sync_files(con, cfg):
     con.execute("INSERT OR REPLACE INTO meta VALUES ('signature', ?)", (sig,))
 
     files, offline, protected = _scan(cfg["photo_dirs"])
-    known = {p: (i, s, m) for i, p, s, m in con.execute("SELECT id, path, size, mtime_ns FROM photos")}
+    known = {p: (i, s, m, err) for i, p, s, m, err in con.execute(
+        "SELECT id, path, size, mtime_ns, error IS NOT NULL FROM photos")}
     seen = set()
     for path, size, mtime in files:
         if path in seen:  # 文件夹互相嵌套时同一张会被扫到两次
@@ -282,11 +280,14 @@ def sync_files(con, cfg):
         old = known.get(path)
         if old is None:
             con.execute("INSERT INTO photos(path, size, mtime_ns) VALUES (?,?,?)", (path, size, mtime))
-        elif old[1:] != (size, mtime):
+        elif old[1:3] != (size, mtime):
             con.execute("UPDATE photos SET size=?, mtime_ns=?, embedding=NULL, error=NULL, group_id=NULL, dhash=NULL "
                         "WHERE id=?", (size, mtime, old[0]))
-    # 无法访问的目录（含非权限类断连子目录）里的照片不算删除，等恢复后照常使用
-    gone = [i for p, (i, _, _) in known.items() if p not in seen and not any(is_under(p, d) for d in protected)]
+        elif retry_failed and old[3]:  # 手动重扫只重试本轮能看到的文件，启动时不反复解码坏图
+            con.execute("UPDATE photos SET error=NULL WHERE id=?", (old[0],))
+    # 暂时无权访问或断连的文件和子目录不算删除，保留已有向量和缩略图
+    gone = [row[0] for p, row in known.items() if p not in seen
+            and not any(p == d or is_under(p, d) for d in protected)]
     con.executemany("DELETE FROM photos WHERE id=?", [(i,) for i in gone])
     con.commit()
     thumbs = thumbs_dir(cfg)

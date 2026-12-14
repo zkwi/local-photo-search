@@ -129,23 +129,40 @@ def test_missing_ignores_offline_folders(ready, tmp_path, monkeypatch):
     monkeypatch.setattr(ready.S, "snap", ready.Snapshot(ids=[1, 2, 3], meta=meta))
     monkeypatch.setitem(ready.CFG, "photo_dirs", [str(online), str(offline)])
     assert call("POST", "/api/missing", json={"ids": [1, 2, 3, 99]}) == (200, {"missing": [2]})
+    real_stat = os.stat
+
+    def deny(path, *args, **kwargs):
+        if path == meta[1]["path"]:
+            raise PermissionError("temporarily unavailable")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", deny)
+    assert ready.missing(ready.IdList(ids=[1, 2, 3])) == {"missing": [2]}
 
 
-def test_duplicates_endpoint(ready, monkeypatch):
+def test_duplicates_endpoint(ready, monkeypatch, tmp_path):
     """按组返回，每组第一张带组标题；一组不拆到两页。"""
-    from test_duplicates import LIBRARY, snapshot
+    from test_duplicates import library_with_copies
 
-    snap = snapshot(LIBRARY)
-    snap.time_of = {r[0]: None for r in LIBRARY}
+    snap = library_with_copies(tmp_path)
+    snap.time_of = dict.fromkeys(snap.ids)
     monkeypatch.setattr(ready.S, "snap", snap)
     status, page = call("GET", "/api/duplicates", params={"limit": 1})
     assert status == 200 and page["has_more"] and (page["groups"], page["total"]) == (3, 6)
+    scan_id = page["scan_id"]
+    assert scan_id == ready.status()["scan_id"]
     assert [(r["id"], r["dup"]["role"]) for r in page["results"]] == [(1, "keep"), (2, "identical")]
     assert page["results"][0]["dup"]["head"] == {"cat": "identical", "cats": ["identical"], "n": 2,
                                                  "extra": 5_000_000, "taken": "2025-05-01 10:00:00"}
     assert "head" not in page["results"][1]["dup"]
     _, page = call("GET", "/api/duplicates", params={"cat": "similar"})
     assert [r["id"] for r in page["results"]] == [8, 7] and page["counts"]["similar"] == 1
+    # 原图离线再重扫，不能继续沿用上一轮的内容验证结果。
+    (tmp_path / "1.jpg").unlink()
+    monkeypatch.setattr(ready.S, "scan_id", ready.S.scan_id + 1)
+    _, page = call("GET", "/api/duplicates", params={"cat": "identical"})
+    assert page["scan_id"] != scan_id
+    assert page["counts"]["identical"] == 0 and not page["results"]
 
 
 def test_add_folder_while_model_loads(library, monkeypatch):
@@ -573,6 +590,50 @@ def test_index_new_avoids_duplicate_full_snapshots_and_reuses_timestamps(library
         assert len(server.S.snap.members) == 1  # 两张相似连拍已并入同一组
         assert len(server.S.snap.folded["all"]) == 1
         assert server.S.snap.dups is None
+    finally:
+        con.close()
+
+
+def test_failed_replacement_and_manual_retry(library, monkeypatch):
+    """替换后整批读取失败时旧照片退出浏览；用不改变时间和大小的修复模拟临时读取失败。"""
+    from test_indexer import CountingModel
+
+    from backend import server
+    from backend.common import open_db
+
+    photos, cfg = library
+    photo = make_photo(photos / "a.jpg")
+    state = server.State()
+    state.phase = "ready"
+    state.model = CountingModel()
+    state.model.device = torch.device("cpu")
+    state.bg = torch.zeros(1, 4)
+    state.scan_lock = threading.Lock()
+    state.cancel_scan = threading.Event()
+    monkeypatch.setattr(server, "CFG", cfg)
+    monkeypatch.setattr(server, "S", state)
+    con = open_db(cfg["index_dir"])
+    try:
+        server.index_new(con, server.scan(con))
+        assert server.status()["count"] == 1
+        raw = photo.read_bytes() + b"padding"
+        photo.write_bytes(b"?" * len(raw))
+        mtime = photo.stat().st_mtime_ns
+        server.index_new(con, server.scan(con))
+        assert server.status()["count"] == 0 and server.status()["skipped"] == 1
+        assert "skipped_paths" not in server.status()
+        assert server.library()["skipped_paths"] == [str(photo)]
+        assert not server.status()["searchable"]  # 还在建库，搜索先排队
+        photo.write_bytes(raw)
+        os.utime(photo, ns=(mtime, mtime))
+        assert server.scan(con)["pending"] == 0
+        scan_id = server.status()["scan_id"]
+        assert call("POST", "/api/rescan?retry_failed=true") == (200, {"rescan": "started"})
+        assert state.scan_lock.acquire(timeout=5)
+        state.scan_lock.release()
+        assert server.status()["scan_id"] == scan_id + 1
+        assert server.status()["count"] == 1 and server.status()["searchable"]
+        assert server.library()["skipped_paths"] == []
     finally:
         con.close()
 

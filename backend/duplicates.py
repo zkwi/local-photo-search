@@ -8,12 +8,15 @@ dHash 也只差几位（2000 张样本里这类误配有上百对，照片之间
 “几乎相同”除了另存的副本，也包括画面没有可见差别的连拍（样本里同一秒的连拍常常如此），对整理来说留一张就够了。
 截图之间只认完全相同：同一个界面不同日子的截图（余额、聊天记录不同）看起来几乎一样，不能建议删掉。
 """
+import hashlib
+import os
+
 import numpy as np
 import torch
 
 from .grouping import STEP
 
-SAME_SIM, SAME_HASH = 0.995, 2  # 完全相同：再加上文件大小、尺寸一样（多是备份或拷贝出来的）
+SAME_SIM, SAME_HASH = 0.995, 2  # 以图搜图时，截图标注“同一张”的视觉相似阈值
 NEAR_SIM, NEAR_HASH = 0.80, 4  # 几乎相同：微信压缩副本的相似度最低约 0.83，dHash 相差 0~1 位，调色后 0~4 位
 CATEGORIES = ("identical", "near", "similar")  # 也是列表里的先后顺序
 FLAT_HASH_MAX = np.uint64(2**64 - 1)
@@ -80,6 +83,32 @@ def mark_same(snap, hits, ref_hash):
     return hits
 
 
+def _identical_copies(meta, order):
+    """只读组内大小相同的候选文件。每份原图最多读一次，按内容保留排序最靠前的一份。"""
+    by_size = {}
+    for pid in order:
+        size = meta[pid].get("bytes")
+        if size:
+            by_size.setdefault(size, []).append(pid)
+    copies = set()
+    for size, candidates in by_size.items():
+        if len(candidates) < 2:
+            continue
+        seen = set()
+        for pid in candidates:
+            try:
+                with open(meta[pid]["path"], "rb") as f:
+                    if os.fstat(f.fileno()).st_size != size:
+                        continue  # 扫描后已被替换
+                    digest = hashlib.file_digest(f, "sha256").digest()
+            except OSError:
+                continue  # 离线、无权限、已删除：不能确认内容相同
+            if digest in seen:
+                copies.add(pid)
+            seen.add(digest)
+    return copies
+
+
 def describe(snap, ids):
     """一组照片：挑出建议保留的一张，其余标上和它（或排在前面的其他张）的关系。"""
     meta = snap.meta
@@ -94,18 +123,14 @@ def describe(snap, ids):
     valid_hash = snap.hashed[rows] & (h != 0) & (h != FLAT_HASH_MAX)
     both = valid_hash[:, None] & valid_hash[None, :]
     shot = snap.is_shot[rows].cpu().numpy()
-    size = np.array([meta[i].get("bytes") or -1 for i in order])
-    w = np.array([meta[i]["width"] or 0 for i in order])
-    hh = np.array([meta[i]["height"] or 0 for i in order])
     earlier = np.tril(np.ones((len(order), len(order)), dtype=bool), -1)  # 只和排在前面（更清晰、更大）的比
-    same = (both & earlier & (dist <= SAME_HASH) & (sims >= SAME_SIM) & (size[:, None] == size[None, :])
-            & (w[:, None] == w[None, :]) & (hh[:, None] == hh[None, :]))
+    copies = _identical_copies(meta, order)
     # 截图之间不算“几乎相同”：同一个界面隔几天截的图（余额、聊天记录不同）相似度和 dHash 都和真副本差不多，
     # 建议删掉其中一张可能丢信息。截图只认完全相同的文件，其余都归“相似”，由用户自己看
     near = both & earlier & (dist <= NEAR_HASH) & (sims >= NEAR_SIM) & ~(shot[:, None] | shot[None, :])
-    roles = dict(zip(order, np.where(same.any(1), "identical", np.where(near.any(1), "near", "similar")).tolist(),
-                     strict=True))
-    if same.any() or near.any():
+    roles = {pid: "identical" if pid in copies else "near" if alike else "similar"
+             for pid, alike in zip(order, near.any(1), strict=True)}
+    if copies or near.any():
         roles[order[0]] = "keep"
         shown = order  # 有多余的：建议保留的排第一，其余按清晰度
     else:
@@ -113,6 +138,7 @@ def describe(snap, ids):
     cats = set(roles.values()) - {"keep"}
     return {"ids": shown, "roles": roles, "cats": cats, "cat": next(c for c in CATEGORIES if c in cats),
             "extra": sum(meta[i].get("bytes") or 0 for i in ids if roles[i] in ("identical", "near")),
+            "identical_bytes": sum(meta[i]["bytes"] for i in copies),
             "taken": meta[shown[0]]["taken_at"]}
 
 
@@ -146,6 +172,8 @@ def page_duplicates(groups, match, cat, offset, limit):
     counts = {"all": len(shown), **{c: sum(c in g["cats"] for g in shown) for c in CATEGORIES}}
     if cat != "all":
         shown = [g for g in shown if cat in g["cats"]]
+    if cat == "identical":  # 混合组里“几乎相同”的照片不会一键选中，不计入可腾出的空间
+        shown = [{**g, "extra": g["identical_bytes"]} for g in shown]
     page, n, pos, last = [], 0, 0, -1
     for k, g in enumerate(shown):
         if pos >= offset:

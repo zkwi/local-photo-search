@@ -97,7 +97,7 @@ class Snapshot:
     bias: object = None  # 每张图对通用文本的基线分，文本搜索时扣掉
     is_shot: object = None
     times: object = None  # 拍摄时间戳，未知为 NaN
-    dups: object = None  # 重复照片组，第一次打开“重复照片”时才算，见 duplicates.py
+    dups: tuple | None = None  # (扫描序号, 重复照片组)，每轮扫描后第一次打开时才核对原文件
 
 
 class State:
@@ -109,6 +109,8 @@ class State:
     task = None  # 后台整理索引时为 {"stage": scan/hash/embed/group, "done": n, "total": m}
     warning = None  # 例如照片目录无法访问：{"code": "dirs_offline", "dirs": [...]}
     last_scan = None
+    scan_id = 0  # 同一秒内完成多次扫描、照片总数不变时也能通知界面
+    skipped_paths = ()  # 最近一次扫描未能加入索引的文件，仅在设置里返回路径
     model = None
     bg = None  # 通用描述的文本向量（去偏用）
     snap: Snapshot | None = None
@@ -118,6 +120,7 @@ class State:
     dup_lock = threading.Lock()  # 同一份快照的重复照片组只算一次
     cancel_scan = threading.Event()  # 目录变更需要尽快重扫时，中止当前 hash/embed 任务
     rescan_again = False  # 扫描进行中又改了文件夹：结束后再扫一次
+    retry_failed = False  # 手动重扫请求随下一次扫描一起消费
     queries = OrderedDict()  # 以图搜图：查询编号 → 图片向量，只留最近几个，翻页时用
     query_lock = threading.Lock()
 
@@ -220,7 +223,9 @@ def in_range(t, start, end):
 def scan(con):
     """扫描照片文件夹，把增删改同步到索引库；删掉的照片立刻从浏览里去掉。"""
     S.task = {"stage": "scan"}
-    sync = sync_files(con, CFG)
+    with S.scan_state_lock:
+        retry_failed, S.retry_failed = S.retry_failed, False
+    sync = sync_files(con, CFG, retry_failed=retry_failed)
     log.info("扫描完成：%s", sync)
     S.warning = {"code": "dirs_offline", "dirs": sync["offline"]} if sync["offline"] else None
     if sync["removed"]:
@@ -257,7 +262,8 @@ def index_new(con, sync):
                 S.snap = build_snapshot(with_vectors=True)
 
         stats = embed_pending(con, S.model, CFG, progress, lock=S.lock, cancel=S.cancel_scan)
-        if stats["embedded"] and last[0] < stats["embedded"] + stats["failed"]:
+        # 原文件被损坏的版本替换时，即使整批解码都失败，也要清掉旧快照中的照片。
+        if last[0] < stats["embedded"] + stats["failed"]:
             S.snap = build_snapshot(with_vectors=True)
         log.info("新照片编码完成：%s", stats)
         if stats["cancelled"] or S.cancel_scan.is_set():
@@ -274,7 +280,9 @@ def index_new(con, sync):
             n = regroup(con, snap.ids, snap.mat, [snap.time_of[i] for i in snap.ids])
             S.snap = _snapshot_with_groups(snap, con)
             log.info("连拍/重复照片分组完成：%d 组", n)
+    S.skipped_paths = [p for (p,) in con.execute("SELECT path FROM photos WHERE error IS NOT NULL")]
     S.last_scan = time.strftime("%Y-%m-%d %H:%M:%S")
+    S.scan_id += 1
 
 
 def boot():
@@ -313,6 +321,8 @@ def boot():
         S.bg = background_embeddings(S.model, con=con, model_id=CFG["model"])  # 命中缓存可跳过重编 94 条通用文本
         S.snap = build_snapshot(with_vectors=True)
         with S.scan_state_lock:
+            if not S.snap.ids and (sync["pending"] or S.rescan_again):
+                S.task = {"stage": "scan"}  # 首批入库前不让排队的搜索误查空库
             S.phase, S.stage = "ready", None
         log.info("就绪：%d 张照片", len(S.snap.ids))
         try:
@@ -372,9 +382,10 @@ def scan_finished():
         _start_rescan_thread()
 
 
-def rescan(cancel_current=False):
+def rescan(cancel_current=False, *, retry_failed=False):
     """后台重新扫描一次。已有扫描在跑时记下来，等它结束后再扫；返回 "started" 或 "queued"。"""
     with S.scan_state_lock:
+        S.retry_failed |= retry_failed
         if not S.scan_lock.acquire(blocking=False):
             S.rescan_again = True
             if cancel_current:
@@ -430,8 +441,12 @@ def page_by_score(snap, scores, offset, limit, kind, exclude=None, start=None, e
     while True:
         picked, seen = [], set()
         if k > 0:
-            vals, idx = torch.topk(scores, k)
-            for v, i in zip(vals.tolist(), idx.tolist(), strict=True):
+            # topk 在不同页取的 k 不同，同分项可能换序甚至落在截断线两侧。
+            # 只用它确定分数线，保留线上的全部同分项，再按快照行号稳定打破平局。
+            cutoff = torch.topk(scores, k, sorted=False).values.min()
+            rows = torch.nonzero(scores >= cutoff).flatten()
+            vals, order = torch.sort(scores[rows], descending=True, stable=True)
+            for v, i in zip(vals[:k].tolist(), rows[order[:k]].tolist(), strict=True):
                 pid = snap.ids[i]
                 if snap.group_of[pid] not in seen:
                     seen.add(snap.group_of[pid])
@@ -460,9 +475,11 @@ LIMIT = Query(120, ge=1, le=PAGE_MAX)
 @app.get("/api/status")
 def status():
     snap = S.snap
+    # 首次建库且还没有可搜索的照片时，让前端保留待执行的搜索，直到首批入库或扫描结束。
+    searchable = S.phase == "ready" and snap is not None and (bool(snap.ids) or S.task is None)
     return {"phase": S.phase, "stage": S.stage, "download": S.download, "error": S.error, "task": S.task,
-            "warning": S.warning,
-            "browsable": snap is not None, "searchable": S.phase == "ready" and snap is not None,
+            "warning": S.warning, "skipped": len(S.skipped_paths), "scan_id": S.scan_id,
+            "browsable": snap is not None, "searchable": searchable,
             "count": len(snap.ids) if snap else 0, "screenshots": snap.counts["screenshot"] if snap else 0,
             "years": snap.years if snap else [], "device": str(S.model.device) if S.model else None}
 
@@ -651,17 +668,20 @@ def duplicates(offset: int = OFFSET, limit: int = LIMIT, kind: str = KIND, cat: 
     """重复照片，按组列出（一组不拆到两页），每张标上建议保留 / 完全相同 / 几乎相同 / 相似。只读，不删任何照片。"""
     from .duplicates import CATEGORIES, find_duplicates, page_duplicates
 
-    snap = get_snap(need_vectors=True)
     t0 = time.perf_counter()
     with S.dup_lock:
-        if snap.dups is None:
-            snap.dups = find_duplicates(snap)
-            log.info("重复照片：%d 组，用时 %.1fs", len(snap.dups), time.perf_counter() - t0)
+        # 等待上一轮核验期间可能已完成重扫，拿到锁后再取快照。
+        scan_id = S.scan_id
+        snap = get_snap(need_vectors=True)
+        if snap.dups is None or snap.dups[0] != scan_id:
+            snap.dups = (scan_id, find_duplicates(snap))
+            log.info("重复照片：%d 组，用时 %.1fs", len(snap.dups[1]), time.perf_counter() - t0)
+        groups = snap.dups[1]
 
     def match(pid):
         return (kind == "all" or snap.meta[pid]["kind"] == kind) and in_range(snap.time_of[pid], start, end)
 
-    page = page_duplicates(snap.dups, match, cat, offset, limit)
+    page = page_duplicates(groups, match, cat, offset, limit)
     results = []
     for g in page["groups"]:
         head = {"cat": g["cat"], "cats": [c for c in CATEGORIES if c in g["cats"]], "n": len(g["ids"]),
@@ -671,6 +691,7 @@ def duplicates(offset: int = OFFSET, limit: int = LIMIT, kind: str = KIND, cat: 
             r["dup"] = {"g": g["ids"][0], "role": g["roles"][pid], **({"head": head} if k == 0 else {})}
             results.append(r)
     return {"results": results, "has_more": page["has_more"], "total": page["photos"], "groups": page["count"],
+            "scan_id": scan_id,
             "extra": page["extra"], "counts": page["counts"], "took_ms": round((time.perf_counter() - t0) * 1000)}
 
 
@@ -704,7 +725,7 @@ def library():
             "count": len(paths), "screenshots": snap.counts.get("screenshot", 0) if snap else 0,
             "groups": sum(len(g) > 1 for g in snap.members.values()) if snap else 0,
             "index_bytes": db_bytes + thumbs_bytes,
-            "last_scan": S.last_scan, "busy": S.scan_lock.locked()}
+            "last_scan": S.last_scan, "skipped_paths": S.skipped_paths, "busy": S.scan_lock.locked()}
 
 
 class LibraryUpdate(BaseModel):
@@ -772,8 +793,14 @@ def missing(body: IdList):
     gone = []
     for pid in body.ids:
         path = snap.meta[pid]["path"] if pid in snap.meta else None
-        if path and any(is_under(path, d) for d in online) and not os.path.exists(path):
+        if not path or not any(is_under(path, d) for d in online):
+            continue
+        try:
+            os.stat(path)
+        except FileNotFoundError:
             gone.append(pid)
+        except OSError:
+            pass  # 权限不足或临时 I/O 故障不能证明照片已删除
     return {"missing": gone}
 
 
@@ -845,12 +872,12 @@ def export(body: ExportRequest):
 
 
 @app.post("/api/rescan")
-def start_rescan():
+def start_rescan(retry_failed: bool = False):
     if S.phase == "error":
         raise HTTPException(500, S.error)
     if S.phase != "ready":
         raise HTTPException(503, {"code": "model_loading"})
-    return {"rescan": rescan()}
+    return {"rescan": rescan(retry_failed=retry_failed)}
 
 
 def _etag_matches(if_none_match, etag):
