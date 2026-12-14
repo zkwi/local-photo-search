@@ -129,7 +129,7 @@ LOCALES.en = {
   "dups.role_near_title": "Looks the same as a larger or sharper photo in this group",
   "dups.select_extras": "Select extra copies in this group",
   "dups.select_all_identical": "Select all extra copies",
-  "dups.refresh_first": "The library changed. Refresh the list after scanning to select extra copies.",
+  "dups.refresh_first": "The library changed or the originals could not be verified. Check that the files are available, then refresh the list after a successful scan.",
   "dups.deleted": "Deleted",
   "dups.removed": { one: "{n} photo was deleted; rescanning the folders to update the index", other: "{n} photos were deleted; rescanning the folders to update the index" },
   "welcome.title": "No photos yet",

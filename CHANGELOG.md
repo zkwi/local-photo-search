@@ -4,6 +4,18 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Fixed
+
+- The first batch of indexed photos no longer cancels a queued image search or leaves a date filter showing an empty library. Older search results offer a refresh after a scan.
+- Interrupted indexing resumes when an offline folder returns. Replaced files lose their old search results and thumbnails even if encoding fails.
+- Duplicate suggestions skip unavailable originals. Selecting extra copies rechecks the chosen groups and stops if the originals have changed or the scan failed. This can take longer on a NAS. Groups labeled **Identical** now count and select only exact copies in **All** as well.
+
+### 中文说明
+
+- 首批照片入库不再打断排队的以图搜图，空白日期页会自动更新，已有搜索结果在重扫后会提示刷新。
+- 建库中断后遇到离线目录，恢复连接再扫描即可续建。替换照片后，即使编码失败也不会留下旧搜索结果和缩略图。
+- 重复照片不再建议保留无法读取的原图。勾选前会复核相关组，原图变化或扫描失败时停止勾选，NAS 上可能需要更多时间。“全部”页中标为“完全相同”的组也只统计和勾选内容一致的副本。
+
 ## [0.6.0] - 2026-12-14
 
 ### Added

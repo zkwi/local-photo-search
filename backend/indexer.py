@@ -258,10 +258,13 @@ def thumbs_dir(cfg):
     return path
 
 
+_PENDING = "embedding IS NULL AND error IS NULL AND id NOT IN (SELECT id FROM temp.deferred)"
+
+
 def sync_files(con, cfg, *, retry_failed=False):
     """把磁盘上的增删改同步到 photos 表，需要重新编码的行把 embedding 置空。
 
-    返回 {"removed": 删除数, "offline": 无法访问的目录, "pending": 待编码数}。
+    返回删除数、变更数、无法访问的目录和本轮可编码的文件数。
     """
     sig = f"{cfg['model']}|image_tokens={IMAGE_TOKENS}"
     row = con.execute("SELECT value FROM meta WHERE key='signature'").fetchone()
@@ -272,7 +275,7 @@ def sync_files(con, cfg, *, retry_failed=False):
     files, offline, protected = _scan(cfg["photo_dirs"])
     known = {p: (i, s, m, err) for i, p, s, m, err in con.execute(
         "SELECT id, path, size, mtime_ns, error IS NOT NULL FROM photos")}
-    seen = set()
+    seen, changed = set(), []
     for path, size, mtime in files:
         if path in seen:  # 文件夹互相嵌套时同一张会被扫到两次
             continue
@@ -281,6 +284,7 @@ def sync_files(con, cfg, *, retry_failed=False):
         if old is None:
             con.execute("INSERT INTO photos(path, size, mtime_ns) VALUES (?,?,?)", (path, size, mtime))
         elif old[1:3] != (size, mtime):
+            changed.append(old[0])
             con.execute("UPDATE photos SET size=?, mtime_ns=?, embedding=NULL, error=NULL, group_id=NULL, dhash=NULL "
                         "WHERE id=?", (size, mtime, old[0]))
         elif retry_failed and old[3]:  # 手动重扫只重试本轮能看到的文件，启动时不反复解码坏图
@@ -289,18 +293,23 @@ def sync_files(con, cfg, *, retry_failed=False):
     gone = [row[0] for p, row in known.items() if p not in seen
             and not any(p == d or is_under(p, d) for d in protected)]
     con.executemany("DELETE FROM photos WHERE id=?", [(i,) for i in gone])
+    # 上次建库中途退出后，未编码的照片也可能在离线盘上。只在当前连接暂缓，避免误记为坏图。
+    con.execute("DELETE FROM temp.deferred")
+    if protected:
+        rows = con.execute("SELECT id, path FROM photos WHERE embedding IS NULL AND error IS NULL")
+        con.executemany("INSERT INTO temp.deferred VALUES (?)", ((i,) for i, p in rows if p not in seen))
     con.commit()
     thumbs = thumbs_dir(cfg)
-    for i in gone:
+    for i in gone + changed:  # 被替换的图片若解码失败，也不能留下旧缩略图
         (thumbs / f"{i}.jpg").unlink(missing_ok=True)
-    pending = con.execute("SELECT COUNT(*) FROM photos WHERE embedding IS NULL AND error IS NULL").fetchone()[0]
-    return {"removed": len(gone), "offline": offline, "pending": pending}
+    pending = con.execute(f"SELECT COUNT(*) FROM photos WHERE {_PENDING}").fetchone()[0]
+    return {"removed": len(gone), "changed": len(changed), "offline": offline, "pending": pending}
 
 
 def embed_pending(con, model, cfg, progress=None, lock=None, cancel=None):
     """编码所有还没有向量的照片。lock 用于和搜索请求共用模型时串行化；cancel 置位时尽快中止。"""
     thumbs = thumbs_dir(cfg)
-    todo = con.execute("SELECT id, path, mtime_ns FROM photos WHERE embedding IS NULL AND error IS NULL").fetchall()
+    todo = con.execute(f"SELECT id, path, mtime_ns FROM photos WHERE {_PENDING}").fetchall()
     total, done, embedded, failed, t0 = len(todo), 0, 0, 0, time.perf_counter()
     cancelled = cancel is not None and cancel.is_set()
     if cancelled:
@@ -416,8 +425,8 @@ def load_index(index_dir):
     """读出全部向量，返回 (id 列表, 向量矩阵, 每张照片的元信息, 每张所属组的 id, 每张的 dHash（没算过为 None）)。"""
     con = open_db(index_dir)
     try:
-        rows = con.execute("SELECT id, path, size, width, height, taken_at, embedding, group_id, dhash FROM photos "
-                           "WHERE embedding IS NOT NULL ORDER BY id").fetchall()
+        rows = con.execute("SELECT id, path, size, width, height, taken_at, embedding, group_id, dhash, mtime_ns "
+                           "FROM photos WHERE embedding IS NOT NULL ORDER BY id").fetchall()
     finally:
         con.close()
     ids = [r[0] for r in rows]
@@ -432,7 +441,7 @@ def load_index(index_dir):
     for r in rows:
         name = os.path.basename(r[1])
         meta[r[0]] = {"path": r[1], "name": name, "bytes": r[2], "width": r[3], "height": r[4],
-                      "taken_at": r[5], "kind": _kind_from_name(name)}
+                      "taken_at": r[5], "kind": _kind_from_name(name), "mtime_ns": r[9]}
     groups = [r[7] or r[0] for r in rows]  # 还没分组的照片自成一组
     return ids, mat, meta, groups, [r[8] for r in rows]
 

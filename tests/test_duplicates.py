@@ -58,11 +58,12 @@ LIBRARY = [
 
 def library_with_copies(tmp_path):
     snap = snapshot(LIBRARY)
-    for pid in (1, 2):
+    for pid in (1, 2, 3, 4):
         path = tmp_path / f"{pid}.jpg"
         with path.open("wb") as f:
             f.truncate(snap.meta[pid]["bytes"])
         snap.meta[pid]["path"] = str(path)
+        snap.meta[pid]["mtime_ns"] = path.stat().st_mtime_ns
     return snap
 
 
@@ -89,6 +90,7 @@ def test_same_visual_scores_are_not_file_identity(tmp_path):
     with different.open("r+b") as f:
         f.seek(-1, 2)
         f.write(b"x")
+    snap.meta[2]["mtime_ns"] = different.stat().st_mtime_ns
     for offline in (False, True):
         if offline:
             different.unlink()
@@ -107,7 +109,28 @@ def test_mixed_group_keeps_one_of_each_distinct_file(tmp_path):
     assert group["roles"] == {1: "keep", 2: "near", 3: "identical", 4: "identical", 5: "near"}
     page = page_duplicates([group], lambda _: True, "identical", 0, 120)
     assert page["extra"] == page["groups"][0]["extra"] == 6
+    assert page_duplicates([group], lambda _: True, "all", 0, 120)["extra"] == 6
+    assert page_duplicates([group], lambda _: True, "near", 0, 120)["extra"] == 12
     assert group["extra"] == 12
+
+
+def test_unavailable_photos_cannot_be_keepers_or_extra_copies(tmp_path):
+    snap = snapshot([(pid, vec(0), H, 3, BIG, None, False, 1) for pid in range(1, 4)])
+    for pid in snap.ids:
+        path = tmp_path / f"{pid}.jpg"
+        snap.meta[pid]["path"] = str(path)
+        if pid != 1:
+            path.write_bytes(b"abc")
+    (group,) = find_duplicates(snap)
+    assert group["ids"][0] == 2 and group["roles"] == {1: "similar", 2: "keep", 3: "identical"}
+    assert group["extra"] == 3
+    (tmp_path / "2.jpg").write_bytes(b"changed")
+    (group,) = find_duplicates(snap)
+    assert group["extra"] == 0 and set(group["roles"].values()) == {"similar"}
+    snap = library_with_copies(tmp_path)
+    (tmp_path / "3.jpg").unlink()  # 唯一尺寸的高清原图不可读，也不能建议只保留它
+    group = next(g for g in find_duplicates(snap) if 4 in g["ids"])
+    assert group["extra"] == 0 and group["cat"] == "similar"
 
 
 def test_page_keeps_groups_whole_and_counts_categories(tmp_path):

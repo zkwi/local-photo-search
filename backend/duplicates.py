@@ -83,30 +83,25 @@ def mark_same(snap, hits, ref_hash):
     return hits
 
 
-def _identical_copies(meta, order):
-    """只读组内大小相同的候选文件。每份原图最多读一次，按内容保留排序最靠前的一份。"""
+def check_originals(meta, order):
+    """只让本轮能打开且与索引一致的原图参与推荐；仅同大小候选需要读完整文件。"""
     by_size = {}
     for pid in order:
         size = meta[pid].get("bytes")
         if size:
             by_size.setdefault(size, []).append(pid)
-    copies = set()
+    checked = {}
     for size, candidates in by_size.items():
-        if len(candidates) < 2:
-            continue
-        seen = set()
         for pid in candidates:
             try:
                 with open(meta[pid]["path"], "rb") as f:
-                    if os.fstat(f.fileno()).st_size != size:
-                        continue  # 扫描后已被替换
-                    digest = hashlib.file_digest(f, "sha256").digest()
+                    st = os.fstat(f.fileno())
+                    if st.st_size != size or st.st_mtime_ns != meta[pid].get("mtime_ns", st.st_mtime_ns):
+                        continue
+                    checked[pid] = hashlib.file_digest(f, "sha256").digest() if len(candidates) > 1 else None
             except OSError:
-                continue  # 离线、无权限、已删除：不能确认内容相同
-            if digest in seen:
-                copies.add(pid)
-            seen.add(digest)
-    return copies
+                continue
+    return checked
 
 
 def describe(snap, ids):
@@ -115,16 +110,25 @@ def describe(snap, ids):
     pixels = lambda i: (meta[i]["width"] or 0) * (meta[i]["height"] or 0)  # noqa: E731
     # 先比分辨率，再比文件大小：同样尺寸的 JPEG，细节越多文件越大，连拍里文件最大的通常也最清晰
     order = sorted(ids, key=lambda i: (-pixels(i), -(meta[i].get("bytes") or 0), i))
+    checked = check_originals(meta, order)
+    order.sort(key=lambda i: i not in checked)  # 离线的高清原图不能作为保留依据
+    seen, copies = set(), set()
+    for pid in order:
+        digest = checked.get(pid)
+        if digest is not None:
+            if digest in seen:
+                copies.add(pid)
+            seen.add(digest)
     rows = [snap.pos[i] for i in order]
     sims = (snap.mat[rows] @ snap.mat[rows].T).float().cpu().numpy()
     h = snap.hashes[rows]
     dist = np.bitwise_count(h[:, None] ^ h[None, :])
     # 与 near_pairs / mark_same 一致：纯黑/纯白图的 dHash 全 0 或全 1，无区分度，不据此建议删除
     valid_hash = snap.hashed[rows] & (h != 0) & (h != FLAT_HASH_MAX)
+    valid_hash &= [pid in checked for pid in order]
     both = valid_hash[:, None] & valid_hash[None, :]
     shot = snap.is_shot[rows].cpu().numpy()
     earlier = np.tril(np.ones((len(order), len(order)), dtype=bool), -1)  # 只和排在前面（更清晰、更大）的比
-    copies = _identical_copies(meta, order)
     # 截图之间不算“几乎相同”：同一个界面隔几天截的图（余额、聊天记录不同）相似度和 dHash 都和真副本差不多，
     # 建议删掉其中一张可能丢信息。截图只认完全相同的文件，其余都归“相似”，由用户自己看
     near = both & earlier & (dist <= NEAR_HASH) & (sims >= NEAR_SIM) & ~(shot[:, None] | shot[None, :])
@@ -138,7 +142,7 @@ def describe(snap, ids):
     cats = set(roles.values()) - {"keep"}
     return {"ids": shown, "roles": roles, "cats": cats, "cat": next(c for c in CATEGORIES if c in cats),
             "extra": sum(meta[i].get("bytes") or 0 for i in ids if roles[i] in ("identical", "near")),
-            "identical_bytes": sum(meta[i]["bytes"] for i in copies),
+            "identical_bytes": sum(meta[i]["bytes"] for i in copies), "checked": checked,
             "taken": meta[shown[0]]["taken_at"]}
 
 
@@ -172,8 +176,11 @@ def page_duplicates(groups, match, cat, offset, limit):
     counts = {"all": len(shown), **{c: sum(c in g["cats"] for g in shown) for c in CATEGORIES}}
     if cat != "all":
         shown = [g for g in shown if cat in g["cats"]]
-    if cat == "identical":  # 混合组里“几乎相同”的照片不会一键选中，不计入可腾出的空间
-        shown = [{**g, "extra": g["identical_bytes"]} for g in shown]
+    # “全部”里标为“完全相同”的组也只选内容相同的副本。切到“几乎相同”后才包含近似图。
+    if cat == "near":
+        shown = [{**g, "cat": "near"} for g in shown]
+    else:
+        shown = [{**g, "extra": g["identical_bytes"]} if g["cat"] == "identical" else g for g in shown]
     page, n, pos, last = [], 0, 0, -1
     for k, g in enumerate(shown):
         if pos >= offset:

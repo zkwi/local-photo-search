@@ -43,7 +43,7 @@ def test_sync_adds_changes_and_removes(library):
     (photos / "sub").mkdir()
     make_photo(photos / "sub" / "b.jpg")  # 子文件夹也要扫到
     con = open_db(cfg["index_dir"])
-    assert sync_files(con, cfg) == {"removed": 0, "offline": [], "pending": 2}
+    assert sync_files(con, cfg) == {"removed": 0, "changed": 0, "offline": [], "pending": 2}
 
     a.unlink()
     assert sync_files(con, cfg)["removed"] == 1
@@ -60,7 +60,12 @@ def test_offline_folder_keeps_index(library):
     result = sync_files(con, cfg)
     assert result["removed"] == 0
     assert result["offline"] == cfg["photo_dirs"]
-    assert con.execute("SELECT COUNT(*) FROM photos").fetchone()[0] == 1
+    assert result["pending"] == 0
+    assert embed_pending(con, CountingModel(), cfg)["failed"] == 0
+    assert con.execute("SELECT error FROM photos").fetchall() == [(None,)]
+    photos.with_name("photos_offline").rename(photos)
+    assert sync_files(con, cfg)["pending"] == 1  # 恢复后自动续建，无需手动重试
+    assert embed_pending(con, CountingModel(), cfg)["embedded"] == 1
 
 
 def test_removed_folder_drops_its_photos(library):
@@ -184,7 +189,7 @@ def test_scan_isolates_subdir_permission_error_and_skips_system_dirs(library, mo
     con = open_db(cfg["index_dir"])
     try:
         result = sync_files(con, cfg)
-        assert result == {"removed": 0, "offline": [], "pending": 2}
+        assert result == {"removed": 0, "changed": 0, "offline": [], "pending": 2}
         paths = {r[0] for r in con.execute("SELECT path FROM photos")}
         assert paths == {str(photos / "root.jpg"), str(photos / "ok" / "good.jpg")}
     finally:
@@ -211,7 +216,10 @@ def test_scan_protects_disconnected_subdir_index(library, monkeypatch):
         monkeypatch.setattr(os, "scandir", fake_scandir)
         res = sync_files(con, cfg)
         assert res["offline"] == [] and res["removed"] == 0
-        assert con.execute("SELECT COUNT(*) FROM photos").fetchone()[0] == 2
+        assert res["pending"] == 1
+        assert embed_pending(con, CountingModel(), cfg)["embedded"] == 1
+        assert con.execute("SELECT path, error FROM photos WHERE embedding IS NULL").fetchall() == [
+            (str(sub / "keep.jpg"), None)]
     finally:
         con.close()
 
@@ -236,7 +244,7 @@ def test_permission_loss_keeps_previous_index_until_real_deletion(library, monke
 
         with monkeypatch.context() as m:
             m.setattr(os, "scandir", deny)
-            assert sync_files(con, cfg) == {"removed": 0, "offline": [], "pending": 0}
+            assert sync_files(con, cfg) == {"removed": 0, "changed": 0, "offline": [], "pending": 0}
             assert thumb.is_file()
         assert sync_files(con, cfg)["pending"] == 0
         path.unlink()
@@ -521,7 +529,7 @@ def test_jxl_scan_exif_rotation_alpha_and_corrupt_graceful(library, tmp_path):
     con = open_db(cfg["index_dir"])
     try:
         sync = sync_files(con, cfg)
-        assert sync == {"removed": 0, "offline": [], "pending": 4}
+        assert sync == {"removed": 0, "changed": 0, "offline": [], "pending": 4}
         stats = embed_pending(con, CountingModel(), cfg)
         assert stats["embedded"] == 2 and stats["failed"] == 2
         rows = {

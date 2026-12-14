@@ -186,6 +186,7 @@ async function pollStatus(epoch) {
       { photos: t("count.photos", { n: s.count }), shots: t("count.screenshots", { n: s.screenshots }) });
     setStatus(warning ? "warn" : "ready", ready + (warning ? t("status.has_warning") : ""), warning);
   }
+  const prevView = app.view;
   if (s.browsable && !prev?.browsable) goHome();
   if (s.searchable && app.pending) {
     const spec = app.pending;
@@ -193,25 +194,25 @@ async function pollStatus(epoch) {
     if (spec.mode === "image" && !spec.path) runImageSearch(spec); // 以图搜图要先上传图片
     else openView(spec);
   }
-  // 新照片加入索引（建索引时每 20 秒左右一批，或扫描结束）：首页还不满一页（第一次建索引）时直接刷新；
-  // 已经满屏了就只提示，免得正在看的照片隔一会儿跳一下。整个任务结束时停在顶部的话再刷新一次；
-  // 大图预览打开或多选期间不静默替换底层列表，只提示刷新，防止当前索引错位或清空勾选
   const grew = prev && s.count !== prev.count;
   // 很快的重扫可能完全落在两次轮询之间，且替换文件后总数可以不变。
   const finished = prev && !s.task && (prev.task || s.scan_id !== prev.scan_id);
-  if ((grew || finished) && app.view?.mode === "recent" && !app.stack.length) {
-    const shouldReload = app.view.results.length < PAGE || (finished && window.scrollY < 200);
-    const defer = viewer.open || app.selected.size > 0;
-    if (shouldReload && !defer) reloadView();
-    else if (grew || (shouldReload && defer)) {
-      if (grew || $("#refresh-note").hidden) {
-        $("#refresh-note").textContent = grew && s.count > prev.count ? t("toolbar.refresh_note") : t("toolbar.refresh_updated");
+  if (app.view?.mode === "dups" && (s.task || s.scan_id !== app.view.scanId || s.warning?.code === "scan_failed")) {
+    clearSuggestedCopies();
+  }
+  if (grew || finished) {
+    for (const v of app.stack) v.stale = true;
+    // 这一轮刚打开的搜索已使用新索引。图片上传期间仍停在首页，换页会中断请求。
+    if (prevView && app.view === prevView) {
+      const n = prevView.results.length;
+      const home = !app.stack.length && (n < PAGE || (finished && window.scrollY < 200));
+      const auto = prevView.mode === "recent" && (!n || home);
+      if (auto && !viewer.open && !app.selected.size && !imageCtrl) reloadView();
+      else {
+        prevView.stale = true;
+        showRefreshNote(s.count > prev.count);
       }
-      $("#refresh-note").hidden = false;
     }
-  } else if (finished && app.view?.mode === "dups") {
-    $("#refresh-note").textContent = t("toolbar.refresh_updated");
-    $("#refresh-note").hidden = false;
   }
   if (finished && settings.open) renderLibrary();
   refreshWelcome();
@@ -311,6 +312,12 @@ function reloadView() {
   if (v) openView({ mode: v.mode, query: v.query, label: v.label, path: v.path, source: v.source, image: v.image, cat: v.cat }, false);
 }
 
+function showRefreshNote(more = false) {
+  const note = $("#refresh-note");
+  note.textContent = t(more ? "toolbar.refresh_note" : "toolbar.refresh_updated");
+  note.hidden = false;
+}
+
 function back() {
   if (!app.stack.length || viewer.open || settings.open || help.open) return;
   hideMenu();
@@ -327,6 +334,11 @@ function back() {
   syncTimeButton();
   app.pending = null;
   $("#q").value = app.view.query || ""; // 搜索框跟着回到那一层的关键词
+  $("#refresh-note").hidden = true;
+  if (app.view.stale) {
+    if (app.view.mode === "recent" && !app.view.results.length) return reloadView();
+    showRefreshNote();
+  }
   render(true);
   $("#grid").classList.remove("stale");
   window.scrollTo(0, app.view.scrollY || 0);
@@ -1014,20 +1026,40 @@ function dupHead(r) {
   return box;
 }
 
+let selectionSeq = 0; // 读 NAS 原图可能很慢，期间手动更改的选择优先
+
+function clearSuggestedCopies() {
+  selectionSeq++;
+  for (const [i, r] of app.selected) {
+    if (r.suggested) setSelected(i, false);
+  }
+  updateSelbar();
+}
+
 async function selectExtras(g = null) {
   const v = app.view;
-  // 重扫后用户可以继续看旧列表，但不能用上一轮的内容核验结果来勾选。
-  let status;
+  const seq = selectionSeq;
+  const groups = g === null ? v.results.filter((r) => r.dup.head).map((r) => r.dup.g) : [g];
+  const verified = new Set();
+  let valid = true;
   try {
-    status = await getJSON("/api/status");
+    for (let start = 0; start < groups.length; start += ID_CHUNK) {
+      const d = await sendJSON("POST", `/api/duplicates/verify?scan_id=${v.scanId}&cat=${v.cat}`,
+        { ids: groups.slice(start, start + ID_CHUNK) });
+      if (app.view !== v || selectionSeq !== seq) return;
+      if (!d.valid) {
+        valid = false;
+        break;
+      }
+      for (const id of d.ids) verified.add(id);
+    }
   } catch (e) {
     if (app.view === v) toast(t("toast.load_failed", { error: e.message }));
     return;
   }
-  if (app.view !== v) return;
-  if (status.task || status.scan_id !== v.scanId) {
-    $("#refresh-note").textContent = t("toolbar.refresh_updated");
-    $("#refresh-note").hidden = false;
+  if (!valid) {
+    clearSuggestedCopies();
+    showRefreshNote();
     toast(t("dups.refresh_first"));
     return;
   }
@@ -1035,8 +1067,7 @@ async function selectExtras(g = null) {
   const changed = new Set(v.results.filter((r) => r.gone).map((r) => r.dup.g));
   v.results.forEach((r, i) => {
     if (g !== null && r.dup.g !== g) return;
-    const extra = r.dup.role === "identical" || (v.cat !== "identical" && r.dup.role === "near");
-    setSelected(i, extra && !changed.has(r.dup.g));
+    setSelected(i, verified.has(r.id) && !changed.has(r.dup.g), true);
   });
   app.lastPick = null;
   updateSelbar();
@@ -1217,14 +1248,15 @@ async function selectAllIdentical() {
   const v = app.view;
   if (!v || v.mode !== "dups" || v.cat !== "identical") return;
   const btn = $("#dup-select-all");
+  const seq = selectionSeq;
   selectingIdentical = true;
   btn.disabled = true;
   try {
-    while (app.view === v && (v.hasMore || v.loading)) {
+    while (app.view === v && seq === selectionSeq && (v.hasMore || v.loading)) {
       if (v.loading) await sleep(50); // loadPage 遇到正在加载会直接返回，不能空转等
       else await loadPage();
     }
-    if (app.view !== v || v.error) return;
+    if (app.view !== v || seq !== selectionSeq || v.error) return;
     await selectExtras();
   } finally {
     selectingIdentical = false;
@@ -1867,7 +1899,7 @@ async function opener(command, args) {
 
 /* 整理重复照片时，用户在资源管理器里删完照片回到窗口：标出列表里已删除的，再重新扫描让索引跟上 */
 let checkGoneOnReturn = false;
-const MISSING_CHUNK = 2500; // 后端 IdList 上限 5000，分片提交避免超限 422
+const ID_CHUNK = 2500; // 后端 IdList 上限 5000，分片提交避免超限 422
 
 async function markDeleted() {
   const v = app.view;
@@ -1877,8 +1909,8 @@ async function markDeleted() {
   if (!ids.length) return;
   const missing = [];
   try {
-    for (let offset = 0; offset < ids.length; offset += MISSING_CHUNK) {
-      const d = await sendJSON("POST", "/api/missing", { ids: ids.slice(offset, offset + MISSING_CHUNK) });
+    for (let offset = 0; offset < ids.length; offset += ID_CHUNK) {
+      const d = await sendJSON("POST", "/api/missing", { ids: ids.slice(offset, offset + ID_CHUNK) });
       if (app.view !== v) return;
       missing.push(...d.missing);
     }
@@ -1887,10 +1919,11 @@ async function markDeleted() {
   }
   if (app.view !== v || !missing.length) return;
   const gone = new Set(missing);
+  const changed = new Set(v.results.filter((r) => gone.has(r.id)).map((r) => r.dup.g));
   v.results.forEach((r, i) => {
+    if (changed.has(r.dup.g)) setSelected(i, false);
     if (!gone.has(r.id)) return;
     r.gone = true;
-    setSelected(i, false);
     const tile = tileAt(i);
     if (tile) markGone(tile);
   });
@@ -1981,9 +2014,10 @@ function updateSelbar() {
   if (toastEl.matches(":popover-open")) positionToast();
 }
 
-function setSelected(i, on) {
+function setSelected(i, on, suggested = false) {
   const r = photoAt(i);
   if (!r || (on && r.gone)) return; // 已经删掉的不能再选
+  if (r.dup) r.suggested = on && suggested;
   if (on) app.selected.set(i, r);
   else app.selected.delete(i);
   const tile = tileAt(i);
@@ -1994,23 +2028,27 @@ function setSelected(i, on) {
 }
 
 function toggleSelect(i) {
+  selectionSeq++;
   setSelected(i, !app.selected.has(i));
   app.lastPick = i;
   updateSelbar();
 }
 
 function selectRange(a, b) {
+  selectionSeq++;
   for (let i = Math.min(a, b); i <= Math.max(a, b); i++) setSelected(i, true);
   app.lastPick = b;
   updateSelbar();
 }
 
 function selectAllLoaded() {
+  selectionSeq++;
   app.view?.results.forEach((_, i) => setSelected(i, true));
   updateSelbar();
 }
 
 function clearSelection() {
+  selectionSeq++;
   for (const i of app.selected.keys()) {
     const tile = tileAt(i);
     if (tile) {

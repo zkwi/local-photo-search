@@ -228,7 +228,8 @@ def scan(con):
     sync = sync_files(con, CFG, retry_failed=retry_failed)
     log.info("扫描完成：%s", sync)
     S.warning = {"code": "dirs_offline", "dirs": sync["offline"]} if sync["offline"] else None
-    if sync["removed"]:
+    # 文件已被替换，旧向量即刻失效。不能等新文件编码成功，模型可能中途报错。
+    if sync["removed"] or sync["changed"]:
         S.snap = build_snapshot(with_vectors=S.snap is not None and S.snap.mat is not None)
     return sync
 
@@ -262,7 +263,7 @@ def index_new(con, sync):
                 S.snap = build_snapshot(with_vectors=True)
 
         stats = embed_pending(con, S.model, CFG, progress, lock=S.lock, cancel=S.cancel_scan)
-        # 原文件被损坏的版本替换时，即使整批解码都失败，也要清掉旧快照中的照片。
+        # 整批解码都失败时也要发布空快照，让首页能显示未入库的文件。
         if last[0] < stats["embedded"] + stats["failed"]:
             S.snap = build_snapshot(with_vectors=True)
         log.info("新照片编码完成：%s", stats)
@@ -414,6 +415,7 @@ def get_snap(need_vectors):
 
 def item(snap, pid, score=None):
     out = {"id": pid, **snap.meta[pid], "count": len(snap.members[snap.group_of[pid]])}
+    out.pop("mtime_ns", None)  # 纳秒时间戳只在后端核对原文件
     if score is not None:
         out["score"] = round(score, 4)
     return out
@@ -782,6 +784,38 @@ def folders(body: PathList):
 
 class IdList(BaseModel):
     ids: list[int] = Field(max_length=5000)
+
+
+@app.post("/api/duplicates/verify")
+def verify_duplicates(body: IdList, scan_id: int, cat: str = DUP_CAT):
+    """勾选前只复核指定组。用户可能在两次扫描之间移走或替换了保留的原图。"""
+    from .duplicates import check_originals
+
+    snap = S.snap
+
+    def current():
+        return (snap is not None and S.snap is snap and S.task is None and S.scan_id == scan_id
+                and (S.warning or {}).get("code") != "scan_failed")
+
+    with S.dup_lock:
+        if not current() or not snap.dups or snap.dups[0] != scan_id:
+            return {"valid": False}
+        wanted = set(body.ids)
+        selected = []
+        for g in snap.dups[1]:
+            head = g["ids"][0]
+            if head not in wanted:
+                continue
+            wanted.remove(head)
+            if check_originals(snap.meta, g["ids"]) != g["checked"]:
+                snap.dups = None  # 下次刷新重新计算建议
+                return {"valid": False}
+            include_near = cat == "near" or (cat != "identical" and g["cat"] == "near")
+            selected.extend(i for i, role in g["roles"].items()
+                            if role == "identical" or (include_near and role == "near"))
+        if wanted or not current():  # 读取 NAS 原图期间可能已切换快照
+            return {"valid": False}
+        return {"valid": True, "ids": selected}
 
 
 @app.post("/api/missing")

@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS photos (
     group_id  INTEGER,        -- 连拍/重复照片分组，值为组内第一张的 id
     dhash     INTEGER         -- 缩略图的 64 位差值哈希（按有符号整数存），用来认出同一张照片的副本
 );
+CREATE TEMP TABLE IF NOT EXISTS deferred (id INTEGER PRIMARY KEY);  -- 本轮扫描暂不可读的待编码照片
 """
 
 

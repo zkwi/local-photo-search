@@ -165,6 +165,43 @@ def test_duplicates_endpoint(ready, monkeypatch, tmp_path):
     assert page["counts"]["identical"] == 0 and not page["results"]
 
 
+def test_verify_duplicates_rechecks_originals_and_scan_state(ready, tmp_path, monkeypatch):
+    from test_duplicates import BIG, H, snapshot, vec
+
+    snap = snapshot([(i, vec(0), H, 3, BIG, None, False, 1) for i in (1, 2, 3)])
+    snap.time_of = dict.fromkeys(snap.ids)
+    monkeypatch.setattr(ready.S, "snap", snap)
+    for pid, data in enumerate((b"abc", b"abc", b"def"), 1):
+        path = tmp_path / f"{pid}.jpg"
+        path.write_bytes(data)
+        snap.meta[pid].update(path=str(path), mtime_ns=path.stat().st_mtime_ns)
+    _, page = call("GET", "/api/duplicates")
+    assert page["extra"] == 3 and "mtime_ns" not in page["results"][0]
+
+    def verify(cat="all", scan_id=page["scan_id"]):
+        status, result = call("POST", "/api/duplicates/verify", json={"ids": [1]},
+                              params={"scan_id": scan_id, "cat": cat})
+        assert status == 200
+        return result
+
+    assert verify() == verify("identical") == {"valid": True, "ids": [2]}
+    assert verify("near") == {"valid": True, "ids": [2, 3]}
+    assert not verify(scan_id=page["scan_id"] - 1)["valid"]
+    with monkeypatch.context() as state:
+        state.setattr(ready.S, "task", {"stage": "scan"})
+        assert not verify()["valid"]
+        state.setattr(ready.S, "task", None)
+        state.setattr(ready.S, "warning", {"code": "scan_failed"})
+        assert not verify()["valid"]
+    # 大小、时间都不变的替换也不能沿用旧的 SHA-256。
+    original = tmp_path / "1.jpg"
+    mtime = original.stat().st_mtime_ns
+    original.write_bytes(b"xyz")
+    os.utime(original, ns=(mtime, mtime))
+    assert not verify()["valid"]
+    assert call("GET", "/api/duplicates", params={"cat": "identical"})[1]["results"] == []
+
+
 def test_add_folder_while_model_loads(library, monkeypatch):
     """首次下载模型要好几分钟，这期间加文件夹：先保存，启动流程结束后再扫描（不能直接扫，模型还没有）。"""
     from backend import common, server
@@ -616,11 +653,16 @@ def test_failed_replacement_and_manual_retry(library, monkeypatch):
     try:
         server.index_new(con, server.scan(con))
         assert server.status()["count"] == 1
+        thumb = f"/thumb/{server.S.snap.ids[0]}"
+        assert call_raw("GET", thumb).status_code == 200
         raw = photo.read_bytes() + b"padding"
         photo.write_bytes(b"?" * len(raw))
         mtime = photo.stat().st_mtime_ns
-        server.index_new(con, server.scan(con))
+        sync = server.scan(con)
+        assert sync["changed"] == 1 and server.status()["count"] == 0  # 编码中断也不会继续返回旧照片
+        server.index_new(con, sync)
         assert server.status()["count"] == 0 and server.status()["skipped"] == 1
+        assert call_raw("GET", thumb).status_code == 404
         assert "skipped_paths" not in server.status()
         assert server.library()["skipped_paths"] == [str(photo)]
         assert not server.status()["searchable"]  # 还在建库，搜索先排队

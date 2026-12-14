@@ -128,7 +128,7 @@ LOCALES["zh-CN"] = {
   "dups.role_near_title": "和这一组里更大或更清晰的一张看起来一样",
   "dups.select_extras": "选中本组多余副本",
   "dups.select_all_identical": "选中全部多余的副本",
-  "dups.refresh_first": "图库有变动，请在扫描完成后刷新列表，再选择多余副本。",
+  "dups.refresh_first": "图库有变动或原图无法核实。请确认原图可用，扫描成功后刷新列表再选。",
   "dups.deleted": "已删除",
   "dups.removed": "{n} 张已删除，正在重新扫描文件夹以更新索引",
   "welcome.title": "还没有照片",
