@@ -4,6 +4,29 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-14
+
+### Added
+
+- **Review skipped files** in Library settings. Expand the list to see which files couldn't be read, then use **Rescan now** to retry them after repair. Unchanged failures stay skipped during automatic startup scans.
+
+### Changed
+
+- **Identical copies** now require matching SHA-256 hashes of the original files. Opening Duplicates after a scan reads same-size candidates within each group, which may take longer on a NAS. Unavailable originals don't qualify.
+- **Select all extra copies** and the space estimate in Identical now exclude near-duplicates in mixed groups. After a rescan, refresh the list before selecting copies.
+
+### Fixed
+
+- Temporary permission or I/O errors on a subfolder or file no longer discard its existing index. Replacing a photo with an unreadable file clears its old search result.
+- Text search, image search and Find similar keep a consistent order across pages when scores tie.
+- Searches submitted during startup retain their date filters and wait for the first batch of photos when building a new library.
+
+### 中文说明
+
+- 图库设置可展开查看未入库的文件路径。修复原图后点“立即重新扫描”即可重试。
+- “完全相同”会核对候选原文件的 SHA-256。批量勾选和空间估算只计内容一致的副本。重扫后需刷新列表再选，NAS 上首次核对可能较慢。
+- 修复子目录暂时无权限时丢失索引、原图损坏后仍显示旧结果、同分搜索翻页重复或漏图，以及启动期间搜索丢失时间筛选的问题。
+
 ## [0.5.0] - 2026-12-05
 
 ### Added
@@ -95,7 +118,8 @@ The first public release.
 - Upgrade in place: extract a new version over the old folder; if its Python dependencies changed, the first launch updates them.
 - Privacy and security: the background service only accepts requests addressed to this computer, the app window has a strict Content Security Policy, and no usage statistics are sent to Hugging Face.
 
-[Unreleased]: https://github.com/zkwi/local-photo-search/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/zkwi/local-photo-search/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/zkwi/local-photo-search/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/zkwi/local-photo-search/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/zkwi/local-photo-search/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/zkwi/local-photo-search/compare/v0.2.0...v0.3.0
